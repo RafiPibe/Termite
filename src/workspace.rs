@@ -15,10 +15,17 @@ use crate::assets::{
     ARROW_UP_SVG, CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, FILE_SVG, FOLDER_OPEN_SVG, FOLDER_SVG,
     REFRESH_SVG,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::assets::{WIN_CLOSE_SVG, WIN_MAXIMIZE_SVG, WIN_MINIMIZE_SVG, WIN_RESTORE_SVG};
+#[cfg(target_os = "linux")]
+use gpui::{Decorations, ResizeEdge, WindowButton};
+#[cfg(target_os = "windows")]
+use gpui::WindowControlArea;
 use crate::completions::ProjectContext;
 use crate::drive::{DirEntryItem, DriveStore, ExplorerTreeRow};
 use crate::markdown_editor::{MarkdownPane, MarkdownPaneEvent};
 use crate::pane::{PaneEvent, PaneViewMode, TerminalPane};
+use crate::platform::{escape_shell_arg, shell_cd_command, shortcuts};
 use crate::session::{SavedSession, SavedTab};
 use crate::split_tree::{CloseResult, PaneId, SplitDirection, SplitNode};
 use crate::theme::{
@@ -153,6 +160,7 @@ pub struct TermiteWorkspace {
     drive_expanded_dirs: HashSet<String>,
     drive_selected_path: Option<String>,
     drive_dir_cache: HashMap<String, (Instant, Vec<DirEntryItem>)>,
+    project_ctx_cache: Option<(String, Instant, ProjectContext)>,
     open_notebook_id: Option<u64>,
     tab_drag: Option<TabDrag>,
     shortcuts_open: bool,
@@ -179,6 +187,7 @@ impl TermiteWorkspace {
             drive_expanded_dirs: HashSet::new(),
             drive_selected_path: None,
             drive_dir_cache: HashMap::new(),
+            project_ctx_cache: None,
             open_notebook_id: None,
             tab_drag: None,
             shortcuts_open: false,
@@ -207,6 +216,7 @@ impl TermiteWorkspace {
             PaneEvent::CwdChanged(path) => {
                 ws.drive.record_folder(path);
                 ws.drive_dir_cache.clear();
+                ws.project_ctx_cache = None;
                 ws.save_session(cx);
                 cx.notify();
             }
@@ -915,7 +925,7 @@ impl TermiteWorkspace {
         }
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_tab_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let active_idx = self.active_tab;
         let tabs_info: Vec<(usize, u64, String, usize)> = self
             .tabs
@@ -942,6 +952,13 @@ impl TermiteWorkspace {
             .min_w_0()
             .gap(px(4.0))
             .overflow_hidden();
+
+        #[cfg(target_os = "linux")]
+        if !self.sidebar_open {
+            if let Some(left_controls) = self.render_linux_caption_buttons(true, window, cx) {
+                tab_strip = tab_strip.child(left_controls);
+            }
+        }
 
         if !self.sidebar_open {
             tab_strip = tab_strip.child(self.render_sidebar_toggle_btn(cx));
@@ -1070,13 +1087,14 @@ impl TermiteWorkspace {
         }
 
         // Empty titlebar spacer: dragging here moves the window, double-clicking zooms/minimizes.
-        tab_strip = tab_strip.child(
-            div()
-                .flex_1()
-                .min_w(px(16.0))
-                .h_full()
-                .on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down),
-        );
+        let drag_spacer = div().flex_1().min_w(px(16.0)).h_full();
+        #[cfg(target_os = "windows")]
+        let drag_spacer = drag_spacer.window_control_area(WindowControlArea::Drag);
+        #[cfg(not(target_os = "windows"))]
+        let drag_spacer = drag_spacer.on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down);
+        #[cfg(target_os = "linux")]
+        let drag_spacer = drag_spacer.on_mouse_down(MouseButton::Right, handle_titlebar_right_click);
+        tab_strip = tab_strip.child(drag_spacer);
 
         let controls = div()
             .flex()
@@ -1104,7 +1122,7 @@ impl TermiteWorkspace {
                         let cwd = this.active_cwd(cx);
                         this.add_tab(cwd, cx);
                     }))
-                    .tooltip(hint_tooltip("New Tab", Some("⌘T")))
+                    .tooltip(hint_tooltip("New Tab", Some(shortcuts::NEW_TAB)))
                     .child("+"),
             )
             // Split Right icon (drawn with native rects)
@@ -1124,7 +1142,7 @@ impl TermiteWorkspace {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.split_active(SplitDirection::Horizontal, cx);
                     }))
-                    .tooltip(hint_tooltip("Split Right", Some("⌘D")))
+                    .tooltip(hint_tooltip("Split Right", Some(shortcuts::SPLIT_RIGHT)))
                     .child(
                         div()
                             .w(px(6.0))
@@ -1159,7 +1177,7 @@ impl TermiteWorkspace {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.split_active(SplitDirection::Vertical, cx);
                     }))
-                    .tooltip(hint_tooltip("Split Down", Some("⌘⇧D")))
+                    .tooltip(hint_tooltip("Split Down", Some(shortcuts::SPLIT_DOWN)))
                     .child(
                         div()
                             .w(px(12.0))
@@ -1211,11 +1229,33 @@ impl TermiteWorkspace {
                         this.shortcuts_open = !this.shortcuts_open;
                         cx.notify();
                     }))
-                    .tooltip(hint_tooltip("Keyboard Shortcuts", Some("⌘/")))
-                    .child("⌘/"),
+                    .tooltip(hint_tooltip("Keyboard Shortcuts", Some(shortcuts::SHORTCUTS)))
+                    .child(shortcuts::SHORTCUTS_PILL),
             );
 
-        div()
+        let right_caption_buttons: Option<gpui::AnyElement> = {
+            #[cfg(target_os = "windows")]
+            {
+                Some(self.render_windows_caption_buttons(window))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.render_linux_caption_buttons(false, window, cx)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = window;
+                None
+            }
+        };
+
+        let right_pad = if right_caption_buttons.is_some() {
+            px(0.0)
+        } else {
+            px(10.0)
+        };
+
+        let bar = div()
             .flex()
             .flex_row()
             .items_center()
@@ -1223,14 +1263,19 @@ impl TermiteWorkspace {
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
             .pl(left_pad)
-            .pr(px(10.0))
+            .pr(right_pad)
             .gap(px(8.0))
             .bg(self.theme.bg_window)
             .border_b_1()
-            .border_color(self.theme.border_subtle)
-            .on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down)
-            .child(tab_strip)
+            .border_color(self.theme.border_subtle);
+        #[cfg(not(target_os = "windows"))]
+        let bar = bar.on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down);
+        #[cfg(target_os = "linux")]
+        let bar = bar.on_mouse_down(MouseButton::Right, handle_titlebar_right_click);
+
+        bar.child(tab_strip)
             .child(controls)
+            .children(right_caption_buttons)
             .into_any_element()
     }
 
@@ -1395,20 +1440,6 @@ fn path_key(path: &[bool]) -> String {
     path.iter().map(|b| if *b { '1' } else { '0' }).collect()
 }
 
-fn escape_shell_arg(s: &str) -> String {
-    if s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
-fn shell_cd_command(path: &str) -> String {
-    format!("cd {}", escape_shell_arg(path))
-}
-
 fn explorer_file_icon_color(name: &str, theme: &Theme) -> Rgba {
     let ext = Path::new(name)
         .extension()
@@ -1419,7 +1450,7 @@ fn explorer_file_icon_color(name: &str, theme: &Theme) -> Rgba {
         Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") => gpui::rgb(0x38BDF8),
         Some("json" | "toml" | "yaml" | "yml") => gpui::rgb(0xEAB308),
         Some("md" | "txt") => gpui::rgb(0x60A5FA),
-        Some("sh" | "zsh" | "bash") => gpui::rgb(0x4ADE80),
+        Some("sh" | "zsh" | "bash" | "ps1" | "bat" | "cmd") => gpui::rgb(0x4ADE80),
         Some("css" | "scss" | "html") => gpui::rgb(0xF472B6),
         _ => theme.text_secondary,
     }
@@ -1467,6 +1498,7 @@ fn compute_container_extent(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn handle_titlebar_drag_mouse_down(ev: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
     if ev.click_count >= 2 {
@@ -1474,6 +1506,12 @@ fn handle_titlebar_drag_mouse_down(ev: &MouseDownEvent, window: &mut Window, cx:
     } else {
         window.start_window_move();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_titlebar_right_click(ev: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
+    window.show_window_menu(ev.position);
 }
 
 impl TermiteWorkspace {
@@ -1495,7 +1533,7 @@ impl TermiteWorkspace {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
             }))
-            .tooltip(hint_tooltip("Toggle Sidebar", Some("⌘B")))
+            .tooltip(hint_tooltip("Toggle Sidebar", Some(shortcuts::TOGGLE_SIDEBAR)))
             .child(
                 div()
                     .flex()
@@ -1535,7 +1573,273 @@ impl TermiteWorkspace {
         items
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn cached_project_context(&mut self, cwd: &str) -> ProjectContext {
+        const TTL: Duration = Duration::from_secs(2);
+        if let Some((cached_cwd, fetched_at, ctx)) = &self.project_ctx_cache
+            && cached_cwd == cwd
+            && fetched_at.elapsed() < TTL
+        {
+            return ctx.clone();
+        }
+        let ctx = ProjectContext::load(cwd);
+        self.project_ctx_cache = Some((cwd.to_string(), Instant::now(), ctx.clone()));
+        ctx
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_windows_caption_buttons(&self, window: &Window) -> gpui::AnyElement {
+        let max_icon = if window.is_maximized() {
+            WIN_RESTORE_SVG
+        } else {
+            WIN_MAXIMIZE_SVG
+        };
+        let btn = |id: &'static str,
+                   icon: &'static [u8],
+                   area: WindowControlArea,
+                   is_close: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(40.0))
+                .h_full()
+                .text_color(self.theme.text_secondary)
+                .cursor(CursorStyle::Arrow)
+                .hover(move |s| {
+                    if is_close {
+                        s.bg(gpui::rgb(0xE81123)).text_color(gpui::rgb(0xFFFFFF))
+                    } else {
+                        s.bg(self.theme.bg_tab_hover)
+                            .text_color(self.theme.text_primary)
+                    }
+                })
+                .window_control_area(area)
+                .child(svg().size(px(12.0)).data(icon))
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h_full()
+            .flex_shrink_0()
+            .child(btn(
+                "win-btn-min",
+                WIN_MINIMIZE_SVG,
+                WindowControlArea::Min,
+                false,
+            ))
+            .child(btn("win-btn-max", max_icon, WindowControlArea::Max, false))
+            .child(btn(
+                "win-btn-close",
+                WIN_CLOSE_SVG,
+                WindowControlArea::Close,
+                true,
+            ))
+            .into_any_element()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_linux_caption_buttons(
+        &self,
+        left_side: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            return None;
+        }
+        let controls = window.window_controls();
+        let layout = cx
+            .button_layout()
+            .unwrap_or_else(gpui::WindowButtonLayout::linux_default);
+        let side = if left_side {
+            layout.left
+        } else {
+            layout.right
+        };
+        let is_max = window.is_maximized();
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h_full()
+            .flex_shrink_0();
+        let mut count = 0usize;
+
+        for button in side.into_iter().flatten() {
+            match button {
+                WindowButton::Minimize if !controls.minimize => continue,
+                WindowButton::Maximize if !controls.maximize => continue,
+                _ => {}
+            }
+            count += 1;
+            let (id, icon, is_close) = match button {
+                WindowButton::Minimize => ("linux-btn-min", WIN_MINIMIZE_SVG, false),
+                WindowButton::Maximize => (
+                    "linux-btn-max",
+                    if is_max {
+                        WIN_RESTORE_SVG
+                    } else {
+                        WIN_MAXIMIZE_SVG
+                    },
+                    false,
+                ),
+                WindowButton::Close => ("linux-btn-close", WIN_CLOSE_SVG, true),
+            };
+            let el = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(36.0))
+                .h_full()
+                .text_color(self.theme.text_secondary)
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| {
+                    if is_close {
+                        s.bg(gpui::rgb(0xE81123)).text_color(gpui::rgb(0xFFFFFF))
+                    } else {
+                        s.bg(self.theme.bg_tab_hover)
+                            .text_color(self.theme.text_primary)
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    match button {
+                        WindowButton::Minimize => window.minimize_window(),
+                        WindowButton::Maximize => window.zoom_window(),
+                        WindowButton::Close => {
+                            if this.on_window_should_close(window, cx) {
+                                window.remove_window();
+                            }
+                        }
+                    }
+                }))
+                .child(svg().size(px(12.0)).data(icon));
+            row = row.child(el);
+        }
+
+        (count > 0).then(|| row.into_any_element())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_linux_resize_handles(&self, tiling: gpui::Tiling) -> Vec<gpui::AnyElement> {
+        if tiling.is_tiled() {
+            return Vec::new();
+        }
+        let edge_t = px(5.0);
+        let corner_t = px(10.0);
+        let mut handles = Vec::new();
+        let make_handle = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
+            div()
+                .id(id)
+                .absolute()
+                .cursor(cursor)
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(edge);
+                })
+        };
+
+        if !tiling.top {
+            handles.push(
+                make_handle("resize-t", ResizeEdge::Top, CursorStyle::ResizeUpDown)
+                    .top_0()
+                    .left(corner_t)
+                    .right(corner_t)
+                    .h(edge_t)
+                    .into_any_element(),
+            );
+        }
+        if !tiling.bottom {
+            handles.push(
+                make_handle("resize-b", ResizeEdge::Bottom, CursorStyle::ResizeUpDown)
+                    .bottom_0()
+                    .left(corner_t)
+                    .right(corner_t)
+                    .h(edge_t)
+                    .into_any_element(),
+            );
+        }
+        if !tiling.left {
+            handles.push(
+                make_handle("resize-l", ResizeEdge::Left, CursorStyle::ResizeLeftRight)
+                    .left_0()
+                    .top(corner_t)
+                    .bottom(corner_t)
+                    .w(edge_t)
+                    .into_any_element(),
+            );
+        }
+        if !tiling.right {
+            handles.push(
+                make_handle("resize-r", ResizeEdge::Right, CursorStyle::ResizeLeftRight)
+                    .right_0()
+                    .top(corner_t)
+                    .bottom(corner_t)
+                    .w(edge_t)
+                    .into_any_element(),
+            );
+        }
+        if !tiling.top && !tiling.left {
+            handles.push(
+                make_handle(
+                    "resize-tl",
+                    ResizeEdge::TopLeft,
+                    CursorStyle::ResizeUpLeftDownRight,
+                )
+                .top_0()
+                .left_0()
+                .size(corner_t)
+                .into_any_element(),
+            );
+        }
+        if !tiling.top && !tiling.right {
+            handles.push(
+                make_handle(
+                    "resize-tr",
+                    ResizeEdge::TopRight,
+                    CursorStyle::ResizeUpRightDownLeft,
+                )
+                .top_0()
+                .right_0()
+                .size(corner_t)
+                .into_any_element(),
+            );
+        }
+        if !tiling.bottom && !tiling.left {
+            handles.push(
+                make_handle(
+                    "resize-bl",
+                    ResizeEdge::BottomLeft,
+                    CursorStyle::ResizeUpRightDownLeft,
+                )
+                .bottom_0()
+                .left_0()
+                .size(corner_t)
+                .into_any_element(),
+            );
+        }
+        if !tiling.bottom && !tiling.right {
+            handles.push(
+                make_handle(
+                    "resize-br",
+                    ResizeEdge::BottomRight,
+                    CursorStyle::ResizeUpLeftDownRight,
+                )
+                .bottom_0()
+                .right_0()
+                .size(corner_t)
+                .into_any_element(),
+            );
+        }
+        handles
+    }
+
+    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let left_pad = if cfg!(target_os = "macos") {
             px(76.0)
         } else {
@@ -1573,6 +1877,24 @@ impl TermiteWorkspace {
         let tab_count = tabs_info.len();
         let active_tab = self.active_tab;
 
+        let sidebar_drag = div().flex_1().h_full();
+        #[cfg(target_os = "windows")]
+        let sidebar_drag = sidebar_drag.window_control_area(WindowControlArea::Drag);
+        #[cfg(not(target_os = "windows"))]
+        let sidebar_drag =
+            sidebar_drag.on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down);
+        #[cfg(target_os = "linux")]
+        let sidebar_drag =
+            sidebar_drag.on_mouse_down(MouseButton::Right, handle_titlebar_right_click);
+
+        #[cfg(target_os = "linux")]
+        let left_linux_controls = self.render_linux_caption_buttons(true, window, cx);
+        #[cfg(not(target_os = "linux"))]
+        let left_linux_controls: Option<gpui::AnyElement> = {
+            let _ = window;
+            None
+        };
+
         let header = div()
             .flex()
             .flex_row()
@@ -1580,18 +1902,23 @@ impl TermiteWorkspace {
             .gap(px(4.0))
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
-            .pl(left_pad)
+            .pl(if left_linux_controls.is_some() {
+                px(0.0)
+            } else {
+                left_pad
+            })
             .pr(px(8.0))
             .border_b_1()
-            .border_color(self.theme.border_subtle)
-            .on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down)
+            .border_color(self.theme.border_subtle);
+        #[cfg(not(target_os = "windows"))]
+        let header = header.on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down);
+        #[cfg(target_os = "linux")]
+        let header = header.on_mouse_down(MouseButton::Right, handle_titlebar_right_click);
+
+        let header = header
+            .children(left_linux_controls)
             .child(self.render_sidebar_toggle_btn(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .on_mouse_down(MouseButton::Left, handle_titlebar_drag_mouse_down),
-            )
+            .child(sidebar_drag)
             .child(
                 div()
                     .flex()
@@ -2048,7 +2375,7 @@ impl TermiteWorkspace {
 
                     reader.into_any_element()
                 } else {
-                    let proj_ctx = ProjectContext::load(&active_cwd);
+                    let proj_ctx = self.cached_project_context(&active_cwd);
                     let project_items = DriveStore::project_workflows(&proj_ctx);
                     let tree_rows: Vec<ExplorerTreeRow> = if !active_cwd.is_empty() && !self.drive_root_collapsed {
                         let expanded = self.drive_expanded_dirs.clone();
@@ -2867,32 +3194,32 @@ impl TermiteWorkspace {
             (
                 "TABS & SPLIT PANES",
                 &[
-                    ("⌘T", "New tab"),
-                    ("⌘W", "Close pane / tab"),
-                    ("⌘D", "Split right"),
-                    ("⌘⇧D", "Split down"),
-                    ("⌘]  /  ⌘[", "Next / previous pane"),
-                    ("⌘⇧] / ⌘⇧[", "Next / previous tab"),
+                    (shortcuts::NEW_TAB, "New tab"),
+                    (shortcuts::CLOSE_PANE, "Close pane / tab"),
+                    (shortcuts::SPLIT_RIGHT, "Split right"),
+                    (shortcuts::SPLIT_DOWN, "Split down"),
+                    (shortcuts::PANE_CYCLE, "Next / previous pane"),
+                    (shortcuts::TAB_CYCLE, "Next / previous tab"),
                     ("Drag Tab", "Drop on edge to split"),
                 ],
             ),
             (
                 "SIDEBAR & PROMPT",
                 &[
-                    ("⌘B  /  ⌘\\", "Toggle sidebar"),
+                    (shortcuts::TOGGLE_SIDEBAR_PAIR, "Toggle sidebar"),
                     ("↑  /  ↓", "Pick suggestion (or history)"),
                     ("Tab / → / ↵", "Accept picked suggestion"),
                     ("Esc", "Hide suggestions"),
-                    ("⇧Enter", "Insert newline"),
+                    (shortcuts::NEWLINE, "Insert newline"),
                 ],
             ),
             (
                 "VIEW & TERMINAL",
                 &[
-                    ("⌘⇧M", "Blocks / Classic mode"),
-                    ("⌘K", "Clear blocks"),
-                    ("⌘= / ⌘- / ⌘0", "Zoom in / out / reset"),
-                    ("⌘/", "Toggle shortcuts"),
+                    (shortcuts::TOGGLE_MODE, "Blocks / Classic mode"),
+                    (shortcuts::CLEAR_BLOCKS, "Clear blocks"),
+                    (shortcuts::ZOOM_TRIPLE, "Zoom in / out / reset"),
+                    (shortcuts::SHORTCUTS, "Toggle shortcuts"),
                 ],
             ),
         ];
@@ -3196,9 +3523,9 @@ impl TermiteWorkspace {
 }
 
 impl Render for TermiteWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar = self.sidebar_open.then(|| self.render_sidebar(cx));
-        let tab_bar = self.render_tab_bar(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
+        let tab_bar = self.render_tab_bar(window, cx);
         let body = if let Some(md) = &self.open_markdown {
             md.clone().into_any_element()
         } else if let Some((root, panes, active_pane)) = self.tabs.get(self.active_tab).map(|tab| {
@@ -3297,7 +3624,7 @@ impl Render for TermiteWorkspace {
             .close_prompt
             .map(|prompt| self.render_close_prompt_overlay(prompt, cx));
 
-        div()
+        let root = div()
             .relative()
             .flex()
             .flex_row()
@@ -3367,6 +3694,23 @@ impl Render for TermiteWorkspace {
             )
             .children(drag_pill)
             .children(shortcuts_overlay)
-            .children(close_prompt_overlay)
+            .children(close_prompt_overlay);
+
+        #[cfg(target_os = "linux")]
+        let root = if let Decorations::Client { tiling } = window.window_decorations() {
+            root.border_color(self.theme.border_subtle)
+                .when(!tiling.top, |el| el.border_t_1())
+                .when(!tiling.bottom, |el| el.border_b_1())
+                .when(!tiling.left, |el| el.border_l_1())
+                .when(!tiling.right, |el| el.border_r_1())
+                .children(self.render_linux_resize_handles(tiling))
+        } else {
+            root
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let _ = window;
+
+        root
     }
 }

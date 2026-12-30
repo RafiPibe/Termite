@@ -21,3 +21,15 @@ pub const COPY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 pub const CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 1 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>"#;
 
 pub const PLAY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M4.25 2.68a.75.75 0 0 1 1.13-.65l8.25 4.82a.75.75 0 0 1 0 1.3l-8.25 4.82a.75.75 0 0 1-1.13-.65V2.68Z"/></svg>"#;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const WIN_MINIMIZE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M3 7.5h10v1H3z"/></svg>"#;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const WIN_MAXIMIZE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" fill-rule="evenodd" d="M3 3h10v10H3V3Zm1 1v8h8V4H4Z" clip-rule="evenodd"/></svg>"#;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const WIN_RESTORE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" fill-rule="evenodd" d="M5 3h8v8h-2v2H3V5h2V3Zm1 1v1h5v5h1V4H6ZM4 6v6h6V6H4Z" clip-rule="evenodd"/></svg>"#;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const WIN_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>"#;

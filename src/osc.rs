@@ -7,6 +7,7 @@
 //! - OSC 133;D[;<code>] -> CommandFinished
 //! - OSC 633;E;<cmd> -> CommandLine (with `\\n` unescaped to `\n`)
 //! - OSC 7;file://<host><path> -> Cwd (percent-decoded)
+//! - OSC 9;9;<path> -> Cwd (Windows Terminal / ConEmu / PowerShell)
 
 const MAX_OSC_LEN: usize = 16 * 1024;
 
@@ -172,6 +173,7 @@ fn parse_osc(raw: &[u8]) -> Option<OscEvent> {
         "133" => parse_osc_133(rest),
         "633" => parse_osc_633(rest),
         "7" => parse_osc_7(rest),
+        "9" => parse_osc_9(rest),
         _ => None,
     }
 }
@@ -237,7 +239,37 @@ fn parse_osc_7(rest: &str) -> Option<OscEvent> {
     let after_scheme = rest.strip_prefix("file://")?;
     let path_start = after_scheme.find('/')?;
     let encoded_path = &after_scheme[path_start..];
-    Some(OscEvent::Cwd(percent_decode(encoded_path)))
+    Some(OscEvent::Cwd(normalize_osc7_path(percent_decode(encoded_path))))
+}
+
+fn normalize_osc7_path(decoded: String) -> String {
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/')
+    {
+        let stripped = &decoded[1..];
+        #[cfg(windows)]
+        {
+            return stripped.replace('/', "\\");
+        }
+        #[cfg(not(windows))]
+        {
+            return stripped.to_string();
+        }
+    }
+    decoded
+}
+
+fn parse_osc_9(rest: &str) -> Option<OscEvent> {
+    let cwd = rest.strip_prefix("9;")?.trim();
+    if cwd.is_empty() {
+        None
+    } else {
+        Some(OscEvent::Cwd(cwd.to_string()))
+    }
 }
 
 fn percent_decode(input: &str) -> String {
@@ -316,6 +348,27 @@ mod tests {
             evs,
             vec![OscEvent::Cwd("/Users/me/Le Projects/Termite".to_string())]
         );
+    }
+
+    #[test]
+    fn decodes_osc_7_windows_drive_and_osc_9_9() {
+        let mut scanner = OscScanner::new();
+        let evs = scanner.feed(
+            b"\x1b]7;file://PC/C:/Users/me/My%20Docs\x07\x1b]7;file:///C%3A/Projects\x07\x1b]9;9;C:\\Users\\me\\Projects\x07",
+        );
+        #[cfg(windows)]
+        let expected = vec![
+            OscEvent::Cwd(r"C:\Users\me\My Docs".to_string()),
+            OscEvent::Cwd(r"C:\Projects".to_string()),
+            OscEvent::Cwd(r"C:\Users\me\Projects".to_string()),
+        ];
+        #[cfg(not(windows))]
+        let expected = vec![
+            OscEvent::Cwd("C:/Users/me/My Docs".to_string()),
+            OscEvent::Cwd("C:/Projects".to_string()),
+            OscEvent::Cwd(r"C:\Users\me\Projects".to_string()),
+        ];
+        assert_eq!(evs, expected);
     }
 
     #[test]

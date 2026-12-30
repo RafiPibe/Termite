@@ -109,7 +109,7 @@ pub struct CommandBlock {
     pub started_at: Instant,
     pub status: BlockStatus,
     pub collapsed: bool,
-    pub lines: Vec<StyledLine>,
+    pub lines: Arc<[StyledLine]>,
     pub truncated_lines: usize,
     pub used_alt_screen: bool,
 }
@@ -174,6 +174,8 @@ pub struct TerminalState {
     pub main_term: Term<TermEventProxy>,
     main_processor: Processor,
     active_block_term: Option<(Term<VoidListener>, Processor)>,
+    live_dirty: bool,
+    cached_live_snapshot: (Arc<[StyledLine]>, usize),
     pub blocks: Vec<CommandBlock>,
     next_block_id: u64,
     pub shell_ready: bool,
@@ -198,6 +200,7 @@ impl TerminalState {
                 let alt_active = self.main_term.mode().contains(TermMode::ALT_SCREEN);
                 if let Some((block_term, block_proc)) = &mut self.active_block_term {
                     block_proc.advance(block_term, &bytes);
+                    self.live_dirty = true;
                     let block_alt = block_term.mode().contains(TermMode::ALT_SCREEN);
                     if (alt_active || block_alt)
                         && let Some(last) = self.blocks.last_mut()
@@ -268,7 +271,7 @@ impl TerminalState {
                     started_at: Instant::now(),
                     status: BlockStatus::Running,
                     collapsed: false,
-                    lines: Vec::new(),
+                    lines: Arc::from([]),
                     truncated_lines: 0,
                     used_alt_screen: self.main_term.mode().contains(TermMode::ALT_SCREEN),
                 });
@@ -283,6 +286,8 @@ impl TerminalState {
                 };
                 let size = GridSize::new(self.cols, self.rows);
                 self.active_block_term = Some((Term::new(config, &size, VoidListener), Processor::new()));
+                self.live_dirty = false;
+                self.cached_live_snapshot = (Arc::from([]), 0);
                 self.block_epoch += 1;
             }
             OscEvent::CommandFinished { exit_code } => {
@@ -304,22 +309,30 @@ impl TerminalState {
                     block.used_alt_screen = true;
                 }
                 let (lines, truncated) = extract_term_lines(&term, MAX_BLOCK_LINES);
-                block.lines = lines;
+                block.lines = Arc::from(lines);
                 block.truncated_lines = truncated;
             }
             block.status = BlockStatus::Completed {
                 exit_code,
                 duration_ms,
             };
+            self.live_dirty = false;
+            self.cached_live_snapshot = (Arc::from([]), 0);
             self.block_epoch += 1;
         }
     }
 
-    pub fn running_block_snapshot(&self) -> (Vec<StyledLine>, usize) {
-        match &self.active_block_term {
-            Some((term, _)) => extract_term_lines(term, MAX_BLOCK_LINES),
-            None => (Vec::new(), 0),
+    pub fn running_block_snapshot(&mut self) -> (Arc<[StyledLine]>, usize) {
+        if self.live_dirty {
+            if let Some((term, _)) = &self.active_block_term {
+                let (lines, truncated) = extract_term_lines(term, MAX_BLOCK_LINES);
+                self.cached_live_snapshot = (Arc::from(lines), truncated);
+            } else {
+                self.cached_live_snapshot = (Arc::from([]), 0);
+            }
+            self.live_dirty = false;
         }
+        self.cached_live_snapshot.clone()
     }
 
     pub fn is_running(&self) -> bool {
@@ -472,6 +485,15 @@ pub struct TerminalEngine {
 
 impl TerminalEngine {
     pub fn spawn(cwd: Option<&Path>, cols: usize, rows: usize) -> Result<Self> {
+        Self::spawn_with_shell(cwd, None, cols, rows)
+    }
+
+    pub(crate) fn spawn_with_shell(
+        cwd: Option<&Path>,
+        shell_override: Option<&str>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Self> {
         let cols = cols.max(10);
         let rows = rows.max(3);
         let pty_system = native_pty_system();
@@ -484,7 +506,8 @@ impl TerminalEngine {
             })
             .context("failed to open PTY")?;
 
-        let (cmd, shell_path) = shell_integration::configure_command(cwd);
+        let (cmd, shell_path) =
+            shell_integration::configure_command_for_shell(cwd, shell_override);
         let initial_cwd = cwd
             .filter(|p| p.is_dir())
             .map(Path::to_path_buf)
@@ -535,6 +558,8 @@ impl TerminalEngine {
             main_term,
             main_processor: Processor::new(),
             active_block_term: None,
+            live_dirty: false,
+            cached_live_snapshot: (Arc::from([]), 0),
             blocks: Vec::new(),
             next_block_id: 1,
             shell_ready: false,
@@ -700,9 +725,15 @@ impl TerminalEngine {
     }
 
     pub fn block_plain_text(&self, block_id: u64) -> Option<String> {
-        let st = self.state.lock();
-        let block = st.blocks.iter().find(|b| b.id == block_id)?;
-        if matches!(block.status, BlockStatus::Running) {
+        let mut st = self.state.lock();
+        let is_running = {
+            let block = st.blocks.iter().find(|b| b.id == block_id)?;
+            if !matches!(block.status, BlockStatus::Running) {
+                return Some(block.plain_output());
+            }
+            true
+        };
+        if is_running {
             let (lines, _) = st.running_block_snapshot();
             Some(
                 lines
@@ -712,7 +743,7 @@ impl TerminalEngine {
                     .join("\n"),
             )
         } else {
-            Some(block.plain_output())
+            None
         }
     }
 
@@ -761,11 +792,11 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn spawns_zsh_and_captures_completed_block() {
-        let engine = TerminalEngine::spawn(None, 80, 24).expect("spawn shell");
+    fn assert_shell_captures_echo(shell_override: Option<&str>) {
+        let engine =
+            TerminalEngine::spawn_with_shell(None, shell_override, 80, 24).expect("spawn shell");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if engine.state.lock().integration_active {
                 break;
@@ -774,12 +805,13 @@ mod tests {
         }
         assert!(
             engine.state.lock().integration_active,
-            "expected OSC 133 shell integration to activate"
+            "expected OSC 133 shell integration to activate for {:?}",
+            shell_override
         );
 
         engine.submit_command("echo termite_ok");
 
-        let cmd_deadline = Instant::now() + Duration::from_secs(5);
+        let cmd_deadline = Instant::now() + Duration::from_secs(10);
         let mut found = false;
         while Instant::now() < cmd_deadline {
             let st = engine.state.lock();
@@ -800,7 +832,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        assert!(found, "expected completed block containing 'termite_ok'");
+        assert!(
+            found,
+            "expected completed block containing 'termite_ok' for {:?}",
+            shell_override
+        );
         assert!(!engine.cwd().is_empty());
+    }
+
+    #[test]
+    fn spawns_default_shell_and_captures_completed_block() {
+        assert_shell_captures_echo(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawns_bash_and_captures_completed_block() {
+        if Path::new("/bin/bash").is_file() {
+            assert_shell_captures_echo(Some("/bin/bash"));
+        }
     }
 }

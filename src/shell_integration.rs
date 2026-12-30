@@ -1,10 +1,38 @@
-//! Cross-platform shell detection and zsh OSC 133/633/7 integration bootstrap.
+//! Cross-platform shell detection and OSC 133/633/7/9;9 integration bootstrap
+//! for zsh, bash, fish, and PowerShell.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use portable_pty::CommandBuilder;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    Zsh,
+    Bash,
+    Fish,
+    PowerShell,
+    Cmd,
+    Other,
+}
+
+pub fn detect_shell_kind(shell: &str) -> ShellKind {
+    let base = shell
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    match stem {
+        "zsh" => ShellKind::Zsh,
+        "bash" => ShellKind::Bash,
+        "fish" => ShellKind::Fish,
+        "pwsh" | "powershell" => ShellKind::PowerShell,
+        "cmd" => ShellKind::Cmd,
+        _ => ShellKind::Other,
+    }
+}
 
 const ZSHENV_SCRIPT: &str = r#"
 if [[ -n "$TERMITE_ORIG_ZDOTDIR" && -f "$TERMITE_ORIG_ZDOTDIR/.zshenv" ]]; then
@@ -87,45 +115,356 @@ if typeset -f add-zsh-hook >/dev/null 2>&1; then
 fi
 "#;
 
-pub fn default_shell() -> String {
-    if let Ok(shell) = std::env::var("SHELL") {
-        let trimmed = shell.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).exists() {
-            return trimmed.to_string();
+// Compatible with both Bash 3.2 (macOS) and Bash 5.x (Linux).
+const BASHRC_SCRIPT: &str = r#"
+if [ "${TERMITE_BASH_LOGIN:-}" = "1" ]; then
+  unset TERMITE_BASH_LOGIN
+  if [ -f /etc/profile ]; then
+    . /etc/profile
+  fi
+  if [ -f "$HOME/.bash_profile" ]; then
+    . "$HOME/.bash_profile"
+  elif [ -f "$HOME/.bash_login" ]; then
+    . "$HOME/.bash_login"
+  elif [ -f "$HOME/.profile" ]; then
+    . "$HOME/.profile"
+  fi
+fi
+
+if [ -f "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi
+
+if [ -z "${__TERMITE_SHELL_INTEGRATION:-}" ]; then
+  __TERMITE_SHELL_INTEGRATION=1
+  __termite_in_cmd=0
+  __termite_at_prompt=0
+
+  __termite_urlencode() {
+    local LC_ALL=C
+    local input="$1"
+    local output=""
+    local i ch hex
+    for (( i = 0; i < ${#input}; i++ )); do
+      ch="${input:i:1}"
+      case "$ch" in
+        [a-zA-Z0-9._~/-]) output+="$ch" ;;
+        *)
+          printf -v hex '%%%02X' "'$ch"
+          output+="$hex"
+          ;;
+      esac
+    done
+    printf '%s' "$output"
+  }
+
+  __termite_preexec() {
+    if [ "${__termite_at_prompt:-0}" != "1" ]; then
+      return
+    fi
+    case "${BASH_COMMAND:-}" in
+      __termite_precmd*) return ;;
+    esac
+    __termite_at_prompt=0
+    local cmd=""
+    cmd="$(HISTTIMEFORMAT="" builtin history 1 2>/dev/null | sed 's/^[[:space:]]*[0-9]*[[:space:]]*//')"
+    if [ -z "$cmd" ]; then
+      cmd="${BASH_COMMAND:-}"
+    fi
+    cmd="${cmd//\\/\\\\}"
+    cmd="${cmd//$'\n'/\\n}"
+    cmd="${cmd//$'\r'/\\r}"
+    cmd="${cmd//$'\007'/}"
+    builtin printf '\033]633;E;%s\007' "$cmd"
+    builtin printf '\033]133;C\007'
+    __termite_in_cmd=1
+  }
+
+  __termite_precmd() {
+    local exit_code=$?
+    if [ "${__termite_in_cmd:-0}" = "1" ]; then
+      builtin printf '\033]133;D;%d\007' "$exit_code"
+      __termite_in_cmd=0
+    fi
+    local encoded_pwd
+    encoded_pwd="$(__termite_urlencode "$PWD")"
+    builtin printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$encoded_pwd"
+    builtin printf '\033]133;A\007'
+    __termite_at_prompt=1
+  }
+
+  trap '__termite_preexec' DEBUG
+
+  if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
+    PROMPT_COMMAND+=(__termite_precmd)
+  elif [ -n "${PROMPT_COMMAND:-}" ]; then
+    PROMPT_COMMAND="${PROMPT_COMMAND%;}; __termite_precmd"
+  else
+    PROMPT_COMMAND="__termite_precmd"
+  fi
+fi
+"#;
+
+const FISH_SCRIPT: &str = r#"
+if set -q __termite_shell_integration
+    exit 0
+end
+set -g __termite_shell_integration 1
+
+function __termite_urlencode --argument-names input
+    if command -sq python3
+        python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/._~-"), end="")' "$input"
+        return
+    end
+    string replace -a '%' '%25' -- "$input" | string replace -a ' ' '%20'
+end
+
+function __termite_emit_cwd
+    set -l encoded (__termite_urlencode "$PWD")
+    set -l host (hostname 2>/dev/null; or echo localhost)
+    printf '\033]7;file://%s%s\007' "$host" "$encoded"
+end
+
+function __termite_prompt --on-event fish_prompt
+    __termite_emit_cwd
+    printf '\033]133;A\007'
+end
+
+function __termite_preexec --on-event fish_preexec
+    set -l cmd (string join '\n' -- $argv)
+    set cmd (string replace -a '\\' '\\\\' -- "$cmd")
+    set cmd (string replace -a (printf '\r') '\\r' -- "$cmd")
+    set cmd (string replace -a (printf '\007') '' -- "$cmd")
+    printf '\033]633;E;%s\007' "$cmd"
+    printf '\033]133;C\007'
+end
+
+function __termite_postexec --on-event fish_postexec
+    printf '\033]133;D;%d\007' $status
+end
+"#;
+
+// Uses [char]0x1b and [char]0x07 (not `e/`a) for Windows PowerShell 5.1 compatibility.
+const POWERSHELL_SCRIPT: &str = r#"
+try {
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [Console]::InputEncoding = $utf8
+    [Console]::OutputEncoding = $utf8
+} catch {}
+
+if (-not $Global:__TermiteShellIntegration) {
+    $Global:__TermiteShellIntegration = $true
+    $Global:__TermiteInCmd = $false
+    $Global:__TermiteEsc = [char]0x1b
+    $Global:__TermiteBel = [char]0x07
+    $Global:__TermiteOrigReadLine = $null
+
+    function Global:__Termite-EncodePath([string]$Path) {
+        $normalized = $Path -replace '\\', '/'
+        if (-not $normalized.StartsWith('/')) {
+            $normalized = '/' + $normalized
+        }
+        $segments = $normalized.Split('/')
+        $encoded = for ($i = 0; $i -lt $segments.Length; $i++) {
+            $seg = $segments[$i]
+            if ($seg -match '^[A-Za-z]:$') {
+                $seg
+            } else {
+                [Uri]::EscapeDataString($seg)
+            }
+        }
+        return ($encoded -join '/')
+    }
+
+    function Global:__Termite-EscapeCmd([string]$Cmd) {
+        $Cmd = $Cmd -replace '\\', '\\'
+        $Cmd = $Cmd -replace "`r", '\r'
+        $Cmd = $Cmd -replace "`n", '\n'
+        $Cmd = $Cmd -replace $Global:__TermiteBel, ''
+        return $Cmd
+    }
+
+    function Global:__Termite-InstallReadLineHook {
+        if ($Global:__TermiteReadLineHooked) { return }
+        if (Get-Command PSConsoleHostReadLine -ErrorAction SilentlyContinue) {
+            $Global:__TermiteOrigReadLine = (Get-Command PSConsoleHostReadLine).ScriptBlock
+            $Global:__TermiteReadLineHooked = $true
+            function Global:PSConsoleHostReadLine {
+                $line = & $Global:__TermiteOrigReadLine
+                if ($null -ne $line -and $line.Length -gt 0) {
+                    $esc = $Global:__TermiteEsc
+                    $bel = $Global:__TermiteBel
+                    $escaped = __Termite-EscapeCmd $line
+                    [Console]::Write("${esc}]633;E;${escaped}${bel}${esc}]133;C${bel}")
+                    $Global:__TermiteInCmd = $true
+                }
+                return $line
+            }
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        "/bin/zsh".to_string()
+
+    Import-Module PSReadLine -ErrorAction SilentlyContinue
+    __Termite-InstallReadLineHook
+
+    if (Test-Path Function:\Global:prompt) {
+        $Global:__TermiteOrigPrompt = (Get-Command Function:\Global:prompt).ScriptBlock
+    } else {
+        $Global:__TermiteOrigPrompt = { "PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) " }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        "/bin/sh".to_string()
+
+    function Global:prompt {
+        $lastSuccess = $?
+        $origExit = $global:LASTEXITCODE
+        $esc = $Global:__TermiteEsc
+        $bel = $Global:__TermiteBel
+
+        if ($Global:__TermiteInCmd) {
+            $exitCode = if ($lastSuccess) {
+                0
+            } elseif ($null -ne $origExit -and $origExit -ne 0) {
+                $origExit
+            } else {
+                1
+            }
+            [Console]::Write("${esc}]133;D;${exitCode}${bel}")
+            $Global:__TermiteInCmd = $false
+        }
+
+        __Termite-InstallReadLineHook
+
+        $loc = $executionContext.SessionState.Path.CurrentLocation
+        if ($loc.Provider.Name -eq 'FileSystem') {
+            $providerPath = $loc.ProviderPath
+            $encoded = __Termite-EncodePath $providerPath
+            $hostName = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } elseif ($env:HOSTNAME) { $env:HOSTNAME } else { 'localhost' }
+            [Console]::Write("${esc}]7;file://${hostName}${encoded}${bel}")
+            [Console]::Write("${esc}]9;9;${providerPath}${bel}")
+        }
+
+        [Console]::Write("${esc}]133;A${bel}")
+        $result = & $Global:__TermiteOrigPrompt
+        $global:LASTEXITCODE = $origExit
+        return "${result}${esc}]133;B${bel}"
     }
+}
+"#;
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn default_shell() -> String {
+    if let Ok(override_shell) = std::env::var("TERMITE_SHELL") {
+        let trimmed = override_shell.trim();
+        if !trimmed.is_empty() {
+            if Path::new(trimmed).exists() {
+                return trimmed.to_string();
+            }
+            if let Some(found) = find_in_path(trimmed) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(shell) = std::env::var("SHELL") {
+            let trimmed = shell.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                return trimmed.to_string();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "/bin/zsh".to_string()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for candidate in [
+                "/bin/bash",
+                "/usr/bin/bash",
+                "/bin/zsh",
+                "/usr/bin/zsh",
+                "/bin/sh",
+            ] {
+                if Path::new(candidate).exists() {
+                    return candidate.to_string();
+                }
+            }
+            "/bin/sh".to_string()
+        }
+    }
+
     #[cfg(windows)]
     {
+        if let Some(pwsh) = find_in_path("pwsh.exe") {
+            return pwsh.to_string_lossy().into_owned();
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let candidate = PathBuf::from(program_files)
+                .join("PowerShell")
+                .join("7")
+                .join("pwsh.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        if let Some(ps) = find_in_path("powershell.exe") {
+            return ps.to_string_lossy().into_owned();
+        }
+        if let Some(sys_root) = std::env::var_os("SystemRoot") {
+            let candidate = PathBuf::from(sys_root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        if let Ok(comspec) = std::env::var("COMSPEC") {
+            let trimmed = comspec.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                return trimmed.to_string();
+            }
+        }
         "powershell.exe".to_string()
     }
 }
 
 pub fn default_cwd() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    crate::platform::home_dir()
         .filter(|p| p.is_dir())
         .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("/"))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from(r"C:\")
+            } else {
+                PathBuf::from("/")
+            }
+        })
 }
 
-fn ensure_zsh_integration_dir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("termite-zsh-{}", std::process::id()));
+fn ensure_integration_dir(prefix: &str) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
+    Ok(dir)
+}
 
+fn ensure_zsh_integration_dir() -> Result<PathBuf> {
+    let dir = ensure_integration_dir("termite-zsh")?;
     fs::write(dir.join(".zshenv"), ZSHENV_SCRIPT)?;
     fs::write(dir.join(".zprofile"), ZPROFILE_SCRIPT)?;
     fs::write(dir.join(".zshrc"), ZSHRC_SCRIPT)?;
@@ -133,23 +472,42 @@ fn ensure_zsh_integration_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn configure_command(cwd: Option<&Path>) -> (CommandBuilder, String) {
-    let shell = default_shell();
-    let is_zsh = Path::new(&shell)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "zsh");
+fn ensure_bash_integration_file() -> Result<PathBuf> {
+    let dir = ensure_integration_dir("termite-bash")?;
+    let path = dir.join("termite.bashrc");
+    fs::write(&path, BASHRC_SCRIPT)?;
+    Ok(path)
+}
 
-    let is_login_posix = Path::new(&shell)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| matches!(n, "zsh" | "bash" | "fish"));
+fn ensure_fish_integration_file() -> Result<PathBuf> {
+    let dir = ensure_integration_dir("termite-fish")?;
+    let path = dir.join("termite.fish");
+    fs::write(&path, FISH_SCRIPT)?;
+    Ok(path)
+}
+
+fn ensure_powershell_integration_file() -> Result<PathBuf> {
+    let dir = ensure_integration_dir("termite-pwsh")?;
+    let path = dir.join("termite.ps1");
+    fs::write(&path, POWERSHELL_SCRIPT)?;
+    Ok(path)
+}
+
+#[allow(dead_code)]
+pub fn configure_command(cwd: Option<&Path>) -> (CommandBuilder, String) {
+    configure_command_for_shell(cwd, None)
+}
+
+pub fn configure_command_for_shell(
+    cwd: Option<&Path>,
+    shell_override: Option<&str>,
+) -> (CommandBuilder, String) {
+    let shell = shell_override
+        .map(str::to_string)
+        .unwrap_or_else(default_shell);
+    let kind = detect_shell_kind(&shell);
 
     let mut cmd = CommandBuilder::new(&shell);
-    if is_login_posix {
-        cmd.arg("-l");
-    }
-
     let start_dir = cwd
         .filter(|p| p.is_dir())
         .map(Path::to_path_buf)
@@ -161,28 +519,94 @@ pub fn configure_command(cwd: Option<&Path>) -> (CommandBuilder, String) {
     cmd.env("TERM_PROGRAM", "Termite");
     cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
 
-    // Finder-launched macOS .app bundles start without LANG/LC_CTYPE; ensure UTF-8.
-    let has_locale = ["LANG", "LC_ALL", "LC_CTYPE"]
-        .iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
-    if !has_locale {
-        cmd.env("LANG", "en_US.UTF-8");
-    }
-
-    if is_zsh {
-        if let Ok(zdotdir) = ensure_zsh_integration_dir() {
-            let (orig_zdotdir, was_set) = match std::env::var("ZDOTDIR") {
-                Ok(val) if !val.is_empty() => (val, "1"),
-                _ => (
-                    std::env::var("HOME").unwrap_or_else(|_| "/".to_string()),
-                    "0",
-                ),
-            };
-            cmd.env("TERMITE_ORIG_ZDOTDIR", orig_zdotdir);
-            cmd.env("TERMITE_ZDOTDIR_WAS_SET", was_set);
-            cmd.env("ZDOTDIR", zdotdir);
+    // Finder-launched macOS .app bundles and some desktop launchers start without LANG/LC_CTYPE.
+    #[cfg(unix)]
+    {
+        let has_locale = ["LANG", "LC_ALL", "LC_CTYPE"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
+        if !has_locale {
+            cmd.env("LANG", "en_US.UTF-8");
         }
     }
 
+    match kind {
+        ShellKind::Zsh => {
+            cmd.arg("-l");
+            if let Ok(zdotdir) = ensure_zsh_integration_dir() {
+                let (orig_zdotdir, was_set) = match std::env::var("ZDOTDIR") {
+                    Ok(val) if !val.is_empty() => (val, "1"),
+                    _ => (
+                        crate::platform::home_dir()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "/".to_string()),
+                        "0",
+                    ),
+                };
+                cmd.env("TERMITE_ORIG_ZDOTDIR", orig_zdotdir);
+                cmd.env("TERMITE_ZDOTDIR_WAS_SET", was_set);
+                cmd.env("ZDOTDIR", zdotdir);
+            }
+        }
+        ShellKind::Bash => {
+            if let Ok(rcfile) = ensure_bash_integration_file() {
+                cmd.arg("--rcfile");
+                cmd.arg(rcfile);
+                cmd.arg("-i");
+                cmd.env("TERMITE_BASH_LOGIN", "1");
+            } else {
+                cmd.arg("-l");
+            }
+        }
+        ShellKind::Fish => {
+            cmd.arg("-l");
+            if let Ok(script) = ensure_fish_integration_file() {
+                let escaped = crate::platform::escape_posix_arg(&script.to_string_lossy());
+                cmd.arg("-C");
+                cmd.arg(format!("source {escaped}"));
+            }
+        }
+        ShellKind::PowerShell => {
+            cmd.arg("-NoLogo");
+            cmd.arg("-NoExit");
+            #[cfg(windows)]
+            {
+                cmd.arg("-ExecutionPolicy");
+                cmd.arg("Bypass");
+            }
+            if let Ok(script) = ensure_powershell_integration_file() {
+                cmd.arg("-File");
+                cmd.arg(script);
+            }
+        }
+        ShellKind::Cmd | ShellKind::Other => {}
+    }
+
     (cmd, shell)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_shell_kinds_across_platforms() {
+        assert_eq!(detect_shell_kind("/bin/zsh"), ShellKind::Zsh);
+        assert_eq!(detect_shell_kind("/usr/bin/bash"), ShellKind::Bash);
+        assert_eq!(detect_shell_kind("/opt/homebrew/bin/fish"), ShellKind::Fish);
+        assert_eq!(
+            detect_shell_kind(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            ShellKind::PowerShell
+        );
+        assert_eq!(
+            detect_shell_kind(r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE"),
+            ShellKind::PowerShell
+        );
+        assert_eq!(detect_shell_kind("pwsh"), ShellKind::PowerShell);
+        assert_eq!(
+            detect_shell_kind(r"C:\Windows\System32\cmd.exe"),
+            ShellKind::Cmd
+        );
+        assert_eq!(detect_shell_kind("/bin/sh"), ShellKind::Other);
+    }
 }

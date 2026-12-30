@@ -1,6 +1,7 @@
 //! Single terminal pane view combining Blocks mode, raw GPU Classic/Alt-Screen mode,
 //! automatic focus handoff, and the multi-line CommandInput editor.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use crate::assets::{
 use crate::completions::ProjectContext;
 use crate::input_editor::{CommandInput, CommandInputEvent};
 use crate::key_encoding::encode_keystroke;
+use crate::platform::shortcuts;
 use crate::session::{MAX_SAVED_BLOCKS_PER_PANE, MAX_SAVED_LINES_PER_BLOCK, SavedBlock, SavedPane};
 use crate::terminal_canvas::TerminalCanvas;
 use crate::terminal_engine::{BlockStatus, CommandBlock, StyledLine, TerminalEngine};
@@ -55,6 +57,12 @@ struct BlockContextMenu {
     has_output: bool,
 }
 
+struct CachedBlockText {
+    font_bits: u32,
+    text: SharedString,
+    runs: Vec<TextRun>,
+}
+
 pub struct TerminalPane {
     pub id: u64,
     pub engine: Arc<TerminalEngine>,
@@ -75,6 +83,7 @@ pub struct TerminalPane {
     branch_picker_open: bool,
     copied_badge: Option<(u64, &'static str)>,
     block_context_menu: Option<BlockContextMenu>,
+    block_text_cache: HashMap<u64, CachedBlockText>,
     scroll_remainder_px: f32,
 }
 
@@ -248,6 +257,7 @@ impl TerminalPane {
             branch_picker_open: false,
             copied_badge: None,
             block_context_menu: None,
+            block_text_cache: HashMap::new(),
             scroll_remainder_px: 0.0,
         }
     }
@@ -288,6 +298,7 @@ impl TerminalPane {
 
     pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
         self.font_size = font_size;
+        self.block_text_cache.clear();
         self.input.update(cx, |input, cx| {
             input.set_font_size(font_size);
             cx.notify();
@@ -309,6 +320,7 @@ impl TerminalPane {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.engine.clear_blocks();
+        self.block_text_cache.clear();
         cx.notify();
     }
 
@@ -385,8 +397,19 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        // Support Cmd+V paste directly in raw PTY mode.
-        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v") {
+        // Support paste directly in raw PTY mode without intercepting plain Ctrl+V / Ctrl+C.
+        let is_paste = {
+            #[cfg(target_os = "macos")]
+            {
+                ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (ks.modifiers.control && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("v"))
+                    || (ks.modifiers.shift && ks.key.eq_ignore_ascii_case("insert"))
+            }
+        };
+        if is_paste {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.engine.paste_text(&text);
                 cx.stop_propagation();
@@ -537,7 +560,7 @@ impl TerminalPane {
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(PaneEvent::ToggleModeRequested);
                             }))
-                            .child("Classic · ⌘⇧M"),
+                            .child(shortcuts::CLASSIC_BADGE),
                     ),
             );
         }
@@ -552,7 +575,7 @@ impl TerminalPane {
     ) -> impl IntoElement {
         let base_font = font(mono_font_family());
         let (running, exited, shell_name, blocks_snapshot, running_live) = {
-            let st = self.engine.state.lock();
+            let mut st = self.engine.state.lock();
             let running = st.is_running();
             let exited = st.exited;
             let shell_name = st.shell_name.clone();
@@ -602,7 +625,7 @@ impl TerminalPane {
                             .font_family(mono_font_family())
                             .text_size(px(11.5))
                             .text_color(self.theme.text_muted)
-                            .child("⌘D split right · ⌘⇧D split down · ⌘T new tab · ⌘B sidebar · ⌘/ shortcuts"),
+                            .child(shortcuts::EMPTY_HINTS),
                     ),
             );
         } else {
@@ -641,7 +664,7 @@ impl TerminalPane {
                     .border_color(self.theme.danger)
                     .text_size(px(12.0))
                     .text_color(self.theme.danger)
-                    .child("Shell process exited. Press ⌘W to close this pane."),
+                    .child(shortcuts::EXITED_HINT),
             );
         }
 
@@ -842,8 +865,11 @@ impl TerminalPane {
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(PaneEvent::ToggleModeRequested);
                                     }))
-                                    .tooltip(hint_tooltip("Toggle Blocks / Classic View", Some("⌘⇧M")))
-                                    .child("Blocks · ⌘⇧M"),
+                                    .tooltip(hint_tooltip(
+                                        "Toggle Blocks / Classic View",
+                                        Some(shortcuts::TOGGLE_MODE),
+                                    ))
+                                    .child(shortcuts::BLOCKS_BADGE),
                             ),
                     )
                     .child(footer),
@@ -852,7 +878,7 @@ impl TerminalPane {
 
     #[allow(clippy::too_many_arguments)]
     fn render_block_card(
-        &self,
+        &mut self,
         block_id: u64,
         command: String,
         cwd: String,
@@ -860,11 +886,12 @@ impl TerminalPane {
         collapsed: bool,
         used_alt_screen: bool,
         is_latest: bool,
-        lines: Vec<StyledLine>,
+        lines: Arc<[StyledLine]>,
         truncated_lines: usize,
         base_font: &Font,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_running_block = matches!(status, BlockStatus::Running);
         let (status_text, status_color, duration_text) = match status {
             BlockStatus::Running => ("running".to_string(), self.theme.accent, None),
             BlockStatus::Completed {
@@ -1104,13 +1131,38 @@ impl TerminalPane {
                     );
                 }
 
-                for line in lines {
-                    if line.spans.is_empty() {
-                        body = body.child(div().h(px((self.font_size * 1.45).ceil())));
-                    } else {
-                        let (text, runs) = styled_line_to_gpui(&line, base_font, &self.theme);
-                        body = body.child(StyledText::new(SharedString::from(text)).with_runs(runs));
+                let font_bits = self.font_size.to_bits();
+                let (text, runs) = if !is_running_block
+                    && let Some(cached) = self
+                        .block_text_cache
+                        .get(&block_id)
+                        .filter(|c| c.font_bits == font_bits)
+                {
+                    (cached.text.clone(), cached.runs.clone())
+                } else {
+                    let (built_text, built_runs) =
+                        styled_block_to_gpui(&lines, base_font, &self.theme);
+                    let shared = SharedString::from(built_text);
+                    if !is_running_block {
+                        if self.block_text_cache.len() > 250 {
+                            self.block_text_cache.clear();
+                        }
+                        self.block_text_cache.insert(
+                            block_id,
+                            CachedBlockText {
+                                font_bits,
+                                text: shared.clone(),
+                                runs: built_runs.clone(),
+                            },
+                        );
                     }
+                    (shared, built_runs)
+                };
+
+                if text.is_empty() {
+                    body = body.child(div().h(px((self.font_size * 1.45).ceil())));
+                } else {
+                    body = body.child(StyledText::new(text).with_runs(runs));
                 }
 
                 block = block.child(body);
@@ -1408,7 +1460,7 @@ struct BlockView {
     cwd: String,
     status: BlockStatus,
     collapsed: bool,
-    lines: Vec<StyledLine>,
+    lines: Arc<[StyledLine]>,
     truncated_lines: usize,
     used_alt_screen: bool,
 }
@@ -1421,44 +1473,107 @@ impl BlockView {
             cwd: block.cwd.clone(),
             status: block.status.clone(),
             collapsed: block.collapsed,
-            lines: block.lines.clone(),
+            lines: Arc::clone(&block.lines),
             truncated_lines: block.truncated_lines,
             used_alt_screen: block.used_alt_screen,
         }
     }
 }
 
-fn styled_line_to_gpui(line: &StyledLine, base_font: &Font, theme: &Theme) -> (String, Vec<TextRun>) {
-    let mut text = String::new();
-    let mut runs = Vec::with_capacity(line.spans.len());
-    for span in &line.spans {
-        if span.text.is_empty() {
-            continue;
+fn styled_block_to_gpui(
+    lines: &[StyledLine],
+    base_font: &Font,
+    theme: &Theme,
+) -> (String, Vec<TextRun>) {
+    let total_bytes: usize = lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.text.len()).sum::<usize>() + 1)
+        .sum();
+    let total_runs: usize = lines.iter().map(|l| l.spans.len() + 1).sum();
+    let mut text = String::with_capacity(total_bytes);
+    let mut runs = Vec::with_capacity(total_runs);
+    let newline_color: Hsla = theme.text_primary.into();
+
+    for (idx, line) in lines.iter().enumerate() {
+        for span in &line.spans {
+            if span.text.is_empty() {
+                continue;
+            }
+            let mut f = base_font.clone();
+            if span.bold {
+                f.weight = FontWeight::BOLD;
+            }
+            if span.italic {
+                f.style = FontStyle::Italic;
+            }
+            let fg: Hsla = resolve_color(span.fg, true, theme);
+            let bg: Option<Hsla> = span.bg.map(|c| resolve_color(c, false, theme));
+            text.push_str(&span.text);
+            runs.push(TextRun {
+                len: span.text.len(),
+                font: f,
+                color: fg,
+                background_color: bg,
+                underline: span.underline.then_some(UnderlineStyle {
+                    color: Some(fg),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            });
         }
-        let mut f = base_font.clone();
-        if span.bold {
-            f.weight = FontWeight::BOLD;
+        if idx + 1 < lines.len() {
+            text.push('\n');
+            runs.push(TextRun {
+                len: 1,
+                font: base_font.clone(),
+                color: newline_color,
+                ..Default::default()
+            });
         }
-        if span.italic {
-            f.style = FontStyle::Italic;
-        }
-        let fg: Hsla = resolve_color(span.fg, true, theme);
-        let bg: Option<Hsla> = span.bg.map(|c| resolve_color(c, false, theme));
-        text.push_str(&span.text);
-        runs.push(TextRun {
-            len: span.text.len(),
-            font: f,
-            color: fg,
-            background_color: bg,
-            underline: span.underline.then_some(UnderlineStyle {
-                color: Some(fg),
-                thickness: px(1.0),
-                wavy: false,
-            }),
-            strikethrough: None,
-        });
     }
+
     (text, runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_engine::StyledSpan;
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+
+    #[test]
+    fn styled_block_to_gpui_preserves_exact_run_byte_lengths() {
+        let theme = Theme::default();
+        let base_font = font(mono_font_family());
+        let lines = vec![
+            StyledLine {
+                spans: vec![StyledSpan {
+                    text: "hello".to_string(),
+                    fg: Color::Named(NamedColor::Foreground),
+                    bg: None,
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                }],
+            },
+            StyledLine { spans: Vec::new() },
+            StyledLine {
+                spans: vec![StyledSpan {
+                    text: "world".to_string(),
+                    fg: Color::Named(NamedColor::Green),
+                    bg: None,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                }],
+            },
+        ];
+        let (text, runs) = styled_block_to_gpui(&lines, &base_font, &theme);
+        assert_eq!(text, "hello\n\nworld");
+        let run_bytes: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(run_bytes, text.len());
+    }
 }
 
 fn format_duration(ms: u64) -> String {

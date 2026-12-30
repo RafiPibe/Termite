@@ -92,6 +92,9 @@ impl DriveStore {
                 WorkflowItem {
                     id: 3,
                     name: "Kill Port 3000".to_string(),
+                    #[cfg(windows)]
+                    command: "Get-NetTCPConnection -LocalPort 3000 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }".to_string(),
+                    #[cfg(not(windows))]
                     command: "lsof -ti :3000 | xargs kill -9".to_string(),
                     description: "Free local dev server port".to_string(),
                     builtin: true,
@@ -99,6 +102,9 @@ impl DriveStore {
                 WorkflowItem {
                     id: 4,
                     name: "Disk Usage Top".to_string(),
+                    #[cfg(windows)]
+                    command: "Get-ChildItem | Select-Object Name, Length | Sort-Object Length -Descending | Select-Object -First 15".to_string(),
+                    #[cfg(not(windows))]
                     command: "du -sh * | sort -hr | head -n 15".to_string(),
                     description: "Largest entries in current folder".to_string(),
                     builtin: true,
@@ -122,6 +128,9 @@ impl DriveStore {
                     NotebookStep {
                         heading: "3. Check listening dev ports".to_string(),
                         note: "See active TCP listeners on localhost.".to_string(),
+                        #[cfg(windows)]
+                        command: "Get-NetTCPConnection -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess".to_string(),
+                        #[cfg(not(windows))]
                         command: "lsof -iTCP -sTCP:LISTEN -n -P".to_string(),
                     },
                 ],
@@ -477,8 +486,7 @@ impl DriveStore {
 }
 
 fn default_drive_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join(".config").join("termite").join("drive.json"))
+    Some(crate::platform::config_dir()?.join("drive.json"))
 }
 
 #[cfg(test)]
@@ -517,13 +525,19 @@ mod tests {
     #[test]
     fn records_and_deduplicates_recent_folders() {
         let mut store = DriveStore::with_defaults(None);
-        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        let tmp_path = std::env::temp_dir();
+        let sub_path = tmp_path.join(format!("termite-drive-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sub_path);
+        fs::create_dir_all(&sub_path).unwrap();
+        let tmp = tmp_path.to_string_lossy().into_owned();
+        let sub = sub_path.to_string_lossy().into_owned();
         store.record_folder(&tmp);
-        store.record_folder("/");
+        store.record_folder(&sub);
         store.record_folder(&tmp);
         assert_eq!(store.recent_folders[0], tmp);
-        assert_eq!(store.recent_folders[1], "/");
+        assert_eq!(store.recent_folders[1], sub);
         assert_eq!(store.recent_folders.len(), 2);
+        let _ = fs::remove_dir_all(&sub_path);
     }
 
     #[test]

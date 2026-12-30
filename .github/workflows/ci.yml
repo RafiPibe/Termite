@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all targets
+        run: cargo check --all-targets
+      - name: Run tests
+        run: cargo test
+      - name: Bundle Termite.app
+        run: bash scripts/bundle-macos.sh
+      - name: Zip Termite.app
+        run: |
+          cd target/release
+          ditto -c -k --keepParent Termite.app termite-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termite-macos
+          path: target/release/termite-macos-arm64.zip
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxkbcommon-x11-dev \
+            libvulkan1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all targets
+        run: cargo check --all-targets
+      - name: Run tests
+        run: cargo test
+      - name: Bundle Linux tarball and .deb
+        run: bash scripts/bundle-linux.sh --deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termite-linux
+          path: |
+            target/release/termite-linux-*.tar.gz
+            target/release/termite_*.deb
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all targets
+        run: cargo check --all-targets
+      - name: Run tests
+        run: cargo test
+      - name: Bundle Windows zip
+        shell: pwsh
+        run: ./scripts/bundle-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termite-windows
+          path: target/release/termite-windows-*.zip

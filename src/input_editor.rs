@@ -1,5 +1,5 @@
 //! Multi-line command input editor with syntax highlighting,
-//! context-aware autocomplete + inline ghost text, mouse selection, IME, and zsh history.
+//! context-aware autocomplete + inline ghost text, mouse selection, IME, and shell history.
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -120,7 +120,7 @@ impl CommandInput {
             last_bounds: None,
             last_line_height: px((font_size * 1.45).ceil()),
             is_selecting: false,
-            history: load_zsh_history(MAX_HISTORY),
+            history: load_shell_history(MAX_HISTORY),
             history_index: None,
             draft_before_history: String::new(),
             project_ctx: ProjectContext::load(initial_cwd),
@@ -1529,16 +1529,129 @@ pub fn parse_zsh_history(raw: &str, max_entries: usize) -> Vec<String> {
     entries
 }
 
-fn load_zsh_history(max_entries: usize) -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let path = PathBuf::from(home).join(".zsh_history");
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
+pub fn parse_bash_history(raw: &str, max_entries: usize) -> Vec<String> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#')
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if entries.last().is_some_and(|last: &String| last == trimmed) {
+            continue;
+        }
+        entries.push(trimmed.to_string());
+    }
+    if entries.len() > max_entries {
+        let excess = entries.len() - max_entries;
+        entries.drain(0..excess);
+    }
+    entries
+}
+
+pub fn parse_fish_history(raw: &str, max_entries: usize) -> Vec<String> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("- cmd: ") else {
+            continue;
+        };
+        let mut cmd = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => cmd.push('\n'),
+                    Some('\\') => cmd.push('\\'),
+                    Some(other) => {
+                        cmd.push('\\');
+                        cmd.push(other);
+                    }
+                    None => cmd.push('\\'),
+                }
+            } else {
+                cmd.push(ch);
+            }
+        }
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if entries.last().is_some_and(|last: &String| last == trimmed) {
+            continue;
+        }
+        entries.push(trimmed.to_string());
+    }
+    if entries.len() > max_entries {
+        let excess = entries.len() - max_entries;
+        entries.drain(0..excess);
+    }
+    entries
+}
+
+fn load_history_file(path: &PathBuf, parser: fn(&str, usize) -> Vec<String>, max_entries: usize) -> Option<Vec<String>> {
+    let bytes = std::fs::read(path).ok()?;
     let raw = String::from_utf8_lossy(&bytes);
-    parse_zsh_history(&raw, max_entries)
+    let parsed = parser(&raw, max_entries);
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+fn load_shell_history(max_entries: usize) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let ps_hist = PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("PowerShell")
+                .join("PSReadLine")
+                .join("ConsoleHost_history.txt");
+            if let Some(entries) = load_history_file(&ps_hist, parse_bash_history, max_entries) {
+                return entries;
+            }
+        }
+        if let Some(home) = crate::platform::home_dir() {
+            for (rel, parser) in [
+                (".bash_history", parse_bash_history as fn(&str, usize) -> Vec<String>),
+                (".zsh_history", parse_zsh_history),
+            ] {
+                if let Some(entries) = load_history_file(&home.join(rel), parser, max_entries) {
+                    return entries;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    #[cfg(not(windows))]
+    {
+        let Some(home) = crate::platform::home_dir() else {
+            return Vec::new();
+        };
+        let zsh = (home.join(".zsh_history"), parse_zsh_history as fn(&str, usize) -> Vec<String>);
+        let bash = (home.join(".bash_history"), parse_bash_history as fn(&str, usize) -> Vec<String>);
+        let fish = (
+            home.join(".local").join("share").join("fish").join("fish_history"),
+            parse_fish_history as fn(&str, usize) -> Vec<String>,
+        );
+
+        let shell = crate::shell_integration::default_shell();
+        let ordered = match crate::shell_integration::detect_shell_kind(&shell) {
+            crate::shell_integration::ShellKind::Bash => [bash, zsh, fish],
+            crate::shell_integration::ShellKind::Fish => [fish, zsh, bash],
+            _ => [zsh, bash, fish],
+        };
+        for (path, parser) in ordered {
+            if let Some(entries) = load_history_file(&path, parser, max_entries) {
+                return entries;
+            }
+        }
+        Vec::new()
+    }
 }
 
 pub(crate) fn previous_grapheme(s: &str, offset: usize) -> usize {
@@ -1631,6 +1744,43 @@ echo hi
             vec!["git status", "echo hi", "ls -la"]
         );
         assert_eq!(parse_zsh_history(raw, 2), vec!["echo hi", "ls -la"]);
+    }
+
+    #[test]
+    fn parses_bash_history_skipping_timestamps() {
+        let raw = "\
+#1700000001
+git status
+#1700000002
+git status
+#1700000003
+echo hi
+# not a timestamp
+";
+        assert_eq!(
+            parse_bash_history(raw, 10),
+            vec!["git status", "echo hi", "# not a timestamp"]
+        );
+        assert_eq!(
+            parse_bash_history(raw, 2),
+            vec!["echo hi", "# not a timestamp"]
+        );
+    }
+
+    #[test]
+    fn parses_fish_history_entries() {
+        let raw = "\
+- cmd: git status
+  when: 1700000001
+- cmd: git status
+  when: 1700000002
+- cmd: printf 'a\\\\nb'\\necho done
+  when: 1700000003
+";
+        assert_eq!(
+            parse_fish_history(raw, 10),
+            vec!["git status", "printf 'a\\nb'\necho done"]
+        );
     }
 
     #[test]

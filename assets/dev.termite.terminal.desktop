@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Termite
+GenericName=Terminal Emulator
+Comment=Fast GPU-accelerated terminal with command blocks
+Exec=termite
+Icon=dev.termite.terminal
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;shell;command;console;pty;
+StartupNotify=true
+StartupWMClass=dev.termite.terminal

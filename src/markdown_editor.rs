@@ -18,6 +18,7 @@ use crate::input_editor::{
     previous_grapheme, previous_word_boundary,
 };
 use crate::markdown::{MdBlock, MdInline, inlines_to_styled_text, parse_markdown};
+use crate::platform::shortcuts;
 use crate::theme::{Theme, hint_tooltip, mono_font_family, shorten_home, ui_font_family};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub struct MarkdownPane {
     copied_code_idx: Option<usize>,
     saved_flash: bool,
     save_error: Option<String>,
+    content_epoch: u64,
+    cached_blocks: (u64, Vec<MdBlock>),
 }
 
 impl EventEmitter<MarkdownPaneEvent> for MarkdownPane {}
@@ -79,6 +82,7 @@ impl MarkdownPane {
         } else {
             MdViewMode::Preview
         };
+        let initial_blocks = parse_markdown(&content);
         Self {
             path,
             saved_content: content.clone(),
@@ -99,6 +103,8 @@ impl MarkdownPane {
             copied_code_idx: None,
             saved_flash: false,
             save_error: None,
+            content_epoch: 1,
+            cached_blocks: (1, initial_blocks),
         }
     }
 
@@ -209,19 +215,24 @@ impl MarkdownPane {
         let alt = ks.modifiers.alt;
         let shift = ks.modifiers.shift;
         let ctrl = ks.modifiers.control;
+        let primary = if cfg!(target_os = "macos") {
+            cmd
+        } else {
+            ctrl
+        };
 
-        if cmd && key.eq_ignore_ascii_case("s") {
+        if primary && !alt && key.eq_ignore_ascii_case("s") {
             self.save_to_disk(cx);
             cx.stop_propagation();
             return;
         }
-        if cmd && key.eq_ignore_ascii_case("a") {
+        if primary && !alt && key.eq_ignore_ascii_case("a") {
             self.move_to(0, window, cx);
             self.select_to(self.content.len(), window, cx);
             cx.stop_propagation();
             return;
         }
-        if cmd && key.eq_ignore_ascii_case("c") {
+        if primary && !alt && key.eq_ignore_ascii_case("c") {
             if !self.selected_range.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(
                     self.content[self.selected_range.clone()].to_string(),
@@ -230,7 +241,7 @@ impl MarkdownPane {
             cx.stop_propagation();
             return;
         }
-        if cmd && key.eq_ignore_ascii_case("x") {
+        if primary && !alt && key.eq_ignore_ascii_case("x") {
             if !self.selected_range.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(
                     self.content[self.selected_range.clone()].to_string(),
@@ -240,11 +251,65 @@ impl MarkdownPane {
             cx.stop_propagation();
             return;
         }
-        if cmd && key.eq_ignore_ascii_case("v") {
+        if primary && !alt && key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                 self.replace_text_in_range(None, &text, window, cx);
             }
             cx.stop_propagation();
+            return;
+        }
+
+        if cfg!(not(target_os = "macos")) && ctrl && !alt && !cmd {
+            match key {
+                "left" => {
+                    let target = previous_word_boundary(&self.content, self.cursor_offset());
+                    if shift {
+                        self.select_to(target, window, cx);
+                    } else {
+                        self.move_to(target, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" => {
+                    let target = next_word_boundary(&self.content, self.cursor_offset());
+                    if shift {
+                        self.select_to(target, window, cx);
+                    } else {
+                        self.move_to(target, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" => {
+                    if shift {
+                        self.select_to(0, window, cx);
+                    } else {
+                        self.move_to(0, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" => {
+                    if shift {
+                        self.select_to(self.content.len(), window, cx);
+                    } else {
+                        self.move_to(self.content.len(), window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    if self.selected_range.is_empty() {
+                        let prev = previous_word_boundary(&self.content, self.cursor_offset());
+                        self.select_to(prev, window, cx);
+                    }
+                    self.replace_text_in_range(None, "", window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -672,7 +737,7 @@ impl MarkdownPane {
                     let is_shell = lang.as_deref().is_some_and(|l| {
                         matches!(
                             l.to_ascii_lowercase().as_str(),
-                            "sh" | "bash" | "zsh" | "shell"
+                            "sh" | "bash" | "zsh" | "shell" | "ps1" | "powershell" | "pwsh" | "cmd" | "bat"
                         )
                     });
                     let lang_label = lang.clone().unwrap_or_else(|| "code".to_string());
@@ -979,10 +1044,13 @@ impl MarkdownPane {
         out
     }
 
-    fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_preview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let base_font = font(ui_font_family());
         let mono_font = font(mono_font_family());
-        let blocks = parse_markdown(&self.content);
+        if self.cached_blocks.0 != self.content_epoch {
+            self.cached_blocks = (self.content_epoch, parse_markdown(&self.content));
+        }
+        let blocks = self.cached_blocks.1.clone();
         let mut code_counter = 0usize;
         let rendered_blocks =
             self.render_md_blocks(&blocks, 1, &base_font, &mono_font, &mut code_counter, cx);
@@ -1119,6 +1187,7 @@ impl EntityInputHandler for MarkdownPane {
             &self.content[..range.start],
             &self.content[range.end..],
         );
+        self.content_epoch += 1;
         let cursor = range.start + new_text.len();
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
@@ -1147,6 +1216,7 @@ impl EntityInputHandler for MarkdownPane {
             &self.content[..range.start],
             &self.content[range.end..],
         );
+        self.content_epoch += 1;
         self.marked_range = (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
         self.selected_range = new_selected_range_utf16
             .as_ref()
@@ -1541,7 +1611,7 @@ impl Render for MarkdownPane {
                             })
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.bg(self.theme.accent).text_color(gpui::rgb(0xFFFFFF)))
-                            .tooltip(hint_tooltip("Save Markdown File", Some("⌘S")))
+                            .tooltip(hint_tooltip("Save Markdown File", Some(shortcuts::SAVE)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_to_disk(cx);
                             }))

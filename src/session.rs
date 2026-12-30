@@ -4,7 +4,8 @@
 //! pane view modes, sidebar state, and recent command blocks using `serde_json::Value`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -65,7 +66,12 @@ impl SavedBlock {
                 duration_ms: self.duration_ms,
             },
             collapsed: self.collapsed,
-            lines: self.lines.into_iter().map(StyledLine::from_plain).collect(),
+            lines: Arc::from(
+                self.lines
+                    .into_iter()
+                    .map(StyledLine::from_plain)
+                    .collect::<Vec<_>>(),
+            ),
             truncated_lines: self.truncated_lines,
             used_alt_screen: self.used_alt_screen,
         }
@@ -347,13 +353,7 @@ fn split_node_from_json(val: &Value) -> Option<SplitNode> {
 }
 
 fn default_session_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        Path::new(&home)
-            .join(".config")
-            .join("termite")
-            .join("session.json"),
-    )
+    Some(crate::platform::config_dir()?.join("session.json"))
 }
 
 #[cfg(test)]

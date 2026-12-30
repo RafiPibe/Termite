@@ -33,13 +33,25 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
             bg_window: rgba(0x16181DC4),
+            #[cfg(not(target_os = "macos"))]
+            bg_window: rgb(0x16181D),
             bg_pane: rgba(0x00000000),
             bg_block: rgb(0x1B1F27),
             bg_block_header: rgba(0x3B82F614),
+            #[cfg(target_os = "macos")]
             bg_input: rgba(0x12141AB8),
+            #[cfg(not(target_os = "macos"))]
+            bg_input: rgb(0x12141A),
+            #[cfg(target_os = "macos")]
             bg_tab_active: rgba(0x272B34CC),
+            #[cfg(not(target_os = "macos"))]
+            bg_tab_active: rgb(0x272B34),
+            #[cfg(target_os = "macos")]
             bg_tab_hover: rgba(0x23273099),
+            #[cfg(not(target_os = "macos"))]
+            bg_tab_hover: rgb(0x232730),
             border_subtle: rgba(0x3A415088),
             border_focus: rgb(0x3B82F6),
             text_primary: rgb(0xECEFF4),
@@ -99,7 +111,11 @@ pub fn ui_font_family() -> &'static str {
     {
         ".SystemUIFont"
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        "Segoe UI"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         "sans-serif"
     }
@@ -180,13 +196,36 @@ fn cube_component(level: u8) -> u8 {
 }
 
 pub fn shorten_home(path: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-        if path == home {
-            return "~".to_string();
-        }
-        if let Some(rest) = path.strip_prefix(&home) {
-            if rest.starts_with('/') {
-                return format!("~{rest}");
+    let home = crate::platform::home_dir().and_then(|h| h.into_os_string().into_string().ok());
+    shorten_home_with(path, home.as_deref(), cfg!(windows))
+}
+
+fn shorten_home_with(path: &str, home: Option<&str>, case_insensitive: bool) -> String {
+    if let Some(home) = home {
+        let home_trimmed = home.trim_end_matches(['/', '\\']);
+        let path_trimmed = path.trim_end_matches(['/', '\\']);
+        if !home_trimmed.is_empty() {
+            let exact_match = if case_insensitive {
+                path_trimmed.eq_ignore_ascii_case(home_trimmed)
+            } else {
+                path_trimmed == home_trimmed
+            };
+            if exact_match {
+                return "~".to_string();
+            }
+            if path.len() > home_trimmed.len() {
+                let prefix_match = if case_insensitive {
+                    path.is_char_boundary(home_trimmed.len())
+                        && path[..home_trimmed.len()].eq_ignore_ascii_case(home_trimmed)
+                } else {
+                    path.starts_with(home_trimmed)
+                };
+                if prefix_match {
+                    let rest = &path[home_trimmed.len()..];
+                    if rest.starts_with(['/', '\\']) {
+                        return format!("~{rest}");
+                    }
+                }
             }
         }
     }
@@ -194,17 +233,35 @@ pub fn shorten_home(path: &str) -> String {
 }
 
 pub fn folder_name(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
+    let home = crate::platform::home_dir().and_then(|h| h.into_os_string().into_string().ok());
+    folder_name_with(path, home.as_deref(), cfg!(windows))
+}
+
+fn folder_name_with(path: &str, home: Option<&str>, case_insensitive: bool) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return "/".to_string();
     }
-    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-        if trimmed == home {
+    // Windows drive roots like "C:\" or "C:/" trim to "C:".
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        return format!("{trimmed}\\");
+    }
+    if let Some(home) = home {
+        let home_trimmed = home.trim_end_matches(['/', '\\']);
+        let matches_home = if case_insensitive {
+            trimmed.eq_ignore_ascii_case(home_trimmed)
+        } else {
+            trimmed == home_trimmed
+        };
+        if !home_trimmed.is_empty() && matches_home {
             return "~".to_string();
         }
     }
     trimmed
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed)
@@ -289,4 +346,50 @@ pub fn hint_tooltip(
     shortcut: Option<&'static str>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_window, cx| cx.new(|_| HintTooltip { label, shortcut }).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortens_unix_and_windows_home_paths() {
+        assert_eq!(shorten_home_with("/Users/me", Some("/Users/me"), false), "~");
+        assert_eq!(
+            shorten_home_with("/Users/me/projects/termite", Some("/Users/me"), false),
+            "~/projects/termite"
+        );
+        assert_eq!(
+            shorten_home_with("/Users/me2/projects", Some("/Users/me"), false),
+            "/Users/me2/projects"
+        );
+        assert_eq!(
+            shorten_home_with(r"c:\users\rafi\Projects", Some(r"C:\Users\Rafi"), true),
+            r"~\Projects"
+        );
+        assert_eq!(
+            shorten_home_with(r"C:\Users\Rafi\", Some(r"C:\Users\Rafi"), true),
+            "~"
+        );
+    }
+
+    #[test]
+    fn extracts_unix_and_windows_folder_names() {
+        assert_eq!(folder_name_with("/", Some("/home/me"), false), "/");
+        assert_eq!(folder_name_with("/home/me", Some("/home/me"), false), "~");
+        assert_eq!(
+            folder_name_with("/home/me/app/", Some("/home/me"), false),
+            "app"
+        );
+        assert_eq!(folder_name_with(r"C:\", Some(r"C:\Users\Rafi"), true), r"C:\");
+        assert_eq!(folder_name_with("C:/", Some(r"C:\Users\Rafi"), true), r"C:\");
+        assert_eq!(
+            folder_name_with(r"c:\users\rafi", Some(r"C:\Users\Rafi"), true),
+            "~"
+        );
+        assert_eq!(
+            folder_name_with(r"C:\Users\Rafi\Projects\", Some(r"C:\Users\Rafi"), true),
+            "Projects"
+        );
+    }
 }

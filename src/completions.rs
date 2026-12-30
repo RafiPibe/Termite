@@ -764,23 +764,27 @@ fn suggest_paths(
         return;
     }
 
-    let (dir_prefix, name_prefix) = match partial.rfind('/') {
+    let (dir_prefix, name_prefix) = match partial.rfind(['/', '\\']) {
         Some(idx) => (&partial[..=idx], &partial[idx + 1..]),
         None => ("", partial),
     };
 
+    let sep = if dir_prefix.contains('\\') { '\\' } else { '/' };
+
     let target_dir = if dir_prefix.is_empty() {
         PathBuf::from(cwd)
-    } else if let Some(rest) = dir_prefix.strip_prefix("~/") {
-        let Some(home) = std::env::var_os("HOME") else {
+    } else if let Some(rest) = dir_prefix
+        .strip_prefix("~/")
+        .or_else(|| dir_prefix.strip_prefix("~\\"))
+    {
+        let Some(home) = crate::platform::home_dir() else {
             return;
         };
-        PathBuf::from(home).join(rest)
-    } else if dir_prefix == "~/" {
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        PathBuf::from(home)
+        if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        }
     } else if Path::new(dir_prefix).is_absolute() {
         PathBuf::from(dir_prefix)
     } else {
@@ -809,12 +813,12 @@ fn suggest_paths(
         }
         let escaped = escape_path_spaces(&format!("{dir_prefix}{name}"));
         let display = if is_dir {
-            format!("{name}/")
+            format!("{name}{sep}")
         } else {
             name
         };
         let full = if is_dir {
-            format!("{base_prefix}{escaped}/")
+            format!("{base_prefix}{escaped}{sep}")
         } else {
             format!("{base_prefix}{escaped}")
         };
@@ -840,7 +844,14 @@ fn suggest_paths(
 
 fn escape_path_spaces(path: &str) -> String {
     if path.contains(' ') {
-        path.replace(' ', "\\ ")
+        #[cfg(windows)]
+        {
+            format!("\"{path}\"")
+        }
+        #[cfg(not(windows))]
+        {
+            path.replace(' ', "\\ ")
+        }
     } else {
         path.to_string()
     }
