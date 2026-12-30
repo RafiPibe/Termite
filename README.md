@@ -180,8 +180,6 @@ scripts/
   bundle-macos.sh      Builds and signs Termite.app
   bundle-linux.sh      Builds Linux tarball, optional ~/.local install, and .deb
   bundle-windows.ps1   Builds Windows zip and optional LocalAppData install
-.github/workflows/
-  release.yml          Tag-triggered release build for macOS, Linux, and Windows
 build.rs               Embeds Windows icon and version info resource
 ```
 
