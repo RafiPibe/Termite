@@ -97,6 +97,7 @@ pub struct SavedTab {
 pub struct SavedSession {
     pub active_tab: usize,
     pub sidebar_open: bool,
+    pub sidebar_width: f32,
     pub sidebar_is_drive: bool,
     pub font_size: f32,
     pub tabs: Vec<SavedTab>,
@@ -164,6 +165,7 @@ impl SavedSession {
             "version": 1,
             "active_tab": self.active_tab,
             "sidebar_open": self.sidebar_open,
+            "sidebar_width": self.sidebar_width,
             "sidebar_is_drive": self.sidebar_is_drive,
             "font_size": self.font_size,
             "tabs": tabs,
@@ -294,6 +296,11 @@ impl SavedSession {
                 .get("sidebar_open")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            sidebar_width: val
+                .get("sidebar_width")
+                .and_then(Value::as_f64)
+                .map(|w| w as f32)
+                .unwrap_or(crate::workspace::DEFAULT_SIDEBAR_WIDTH),
             sidebar_is_drive: val
                 .get("sidebar_is_drive")
                 .and_then(Value::as_bool)
@@ -367,6 +374,7 @@ mod tests {
         let session = SavedSession {
             active_tab: 0,
             sidebar_open: false,
+            sidebar_width: 320.0,
             sidebar_is_drive: true,
             font_size: 14.0,
             tabs: vec![SavedTab {
@@ -402,6 +410,7 @@ mod tests {
         let parsed = SavedSession::from_json_str(&raw).expect("parse session json");
         assert_eq!(parsed.active_tab, 0);
         assert!(!parsed.sidebar_open);
+        assert_eq!(parsed.sidebar_width, 320.0);
         assert!(parsed.sidebar_is_drive);
         assert_eq!(parsed.tabs.len(), 1);
         assert_eq!(parsed.tabs[0].active_pane, 11);

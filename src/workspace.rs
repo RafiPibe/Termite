@@ -36,7 +36,11 @@ const DEFAULT_FONT_SIZE: f32 = 13.5;
 const MIN_FONT_SIZE: f32 = 10.0;
 const MAX_FONT_SIZE: f32 = 24.0;
 const TAB_BAR_HEIGHT: f32 = 38.0;
-const SIDEBAR_WIDTH: f32 = 250.0;
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 250.0;
+const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+const MAX_SIDEBAR_WIDTH: f32 = 600.0;
+/// Space the sidebar always leaves for the terminal area.
+const MIN_CONTENT_WIDTH: f32 = 320.0;
 
 actions!(
     termite,
@@ -154,6 +158,9 @@ pub struct TermiteWorkspace {
     theme: Theme,
     resize_drag: Option<ResizeDrag>,
     sidebar_open: bool,
+    sidebar_width: f32,
+    /// Distance from the pointer to the sidebar's right edge while it is being dragged.
+    sidebar_drag_offset: Option<f32>,
     sidebar_section: SidebarSection,
     drive: DriveStore,
     drive_root_collapsed: bool,
@@ -181,6 +188,8 @@ impl TermiteWorkspace {
             theme: Theme::default(),
             resize_drag: None,
             sidebar_open: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_drag_offset: None,
             sidebar_section: SidebarSection::Sessions,
             drive: DriveStore::load(),
             drive_root_collapsed: false,
@@ -245,6 +254,9 @@ impl TermiteWorkspace {
 
         self.font_size = saved.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.sidebar_open = saved.sidebar_open;
+        self.sidebar_width = saved
+            .sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         self.sidebar_section = if saved.sidebar_is_drive {
             SidebarSection::Drive
         } else {
@@ -333,6 +345,7 @@ impl TermiteWorkspace {
         SavedSession {
             active_tab: self.active_tab.min(tabs.len() - 1),
             sidebar_open: self.sidebar_open,
+            sidebar_width: self.sidebar_width,
             sidebar_is_drive: self.sidebar_section == SidebarSection::Drive,
             font_size: self.font_size,
             tabs,
@@ -832,12 +845,35 @@ impl TermiteWorkspace {
         self.open_close_prompt(ClosePromptAction::QuitApp, window, cx);
     }
 
+    /// Width the sidebar currently occupies: zero when closed, otherwise the chosen
+    /// width limited to what fits in the window.
+    fn visible_sidebar_width(&self, window: &Window) -> f32 {
+        if self.sidebar_open {
+            clamp_sidebar_width(self.sidebar_width, f32::from(window.viewport_size().width))
+        } else {
+            0.0
+        }
+    }
+
     fn on_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(offset) = self.sidebar_drag_offset {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.sidebar_width = clamp_sidebar_width(
+                    f32::from(event.position.x) + offset,
+                    f32::from(window.viewport_size().width),
+                );
+            } else {
+                self.sidebar_drag_offset = None;
+            }
+            cx.notify();
+            return;
+        }
+
         if let Some(drag) = &self.resize_drag {
             let delta = match drag.direction {
                 SplitDirection::Horizontal => f32::from(event.position.x - drag.start_pos.x),
@@ -880,7 +916,7 @@ impl TermiteWorkspace {
                 }
             } else {
                 let vp = window.viewport_size();
-                let sidebar_w = if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 };
+                let sidebar_w = self.visible_sidebar_width(window);
                 let term_w = (f32::from(vp.width) - sidebar_w).max(100.0);
                 let term_h = (f32::from(vp.height) - TAB_BAR_HEIGHT).max(100.0);
                 let nx = ((f32::from(drag.current_pos.x) - sidebar_w) / term_w).clamp(0.0, 1.0);
@@ -914,6 +950,10 @@ impl TermiteWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.resize_drag = None;
+        if self.sidebar_drag_offset.take().is_some() {
+            self.save_session(cx);
+            cx.notify();
+        }
         if let Some(drag) = self.tab_drag.take() {
             if drag.active
                 && let Some(zone) = drag.dock_zone
@@ -1348,7 +1388,7 @@ impl TermiteWorkspace {
                                     &divider_path,
                                     dir,
                                     window.viewport_size(),
-                                    this.sidebar_open,
+                                    this.visible_sidebar_width(window),
                                 );
                                 this.resize_drag = Some(ResizeDrag {
                                     path: divider_path.clone(),
@@ -1379,7 +1419,7 @@ impl TermiteWorkspace {
                                     &divider_path,
                                     dir,
                                     window.viewport_size(),
-                                    this.sidebar_open,
+                                    this.visible_sidebar_width(window),
                                 );
                                 this.resize_drag = Some(ResizeDrag {
                                     path: divider_path.clone(),
@@ -1463,14 +1503,18 @@ fn is_markdown_filename(name: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
+fn clamp_sidebar_width(width: f32, viewport_width: f32) -> f32 {
+    let max = (viewport_width - MIN_CONTENT_WIDTH).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+    width.clamp(MIN_SIDEBAR_WIDTH, max)
+}
+
 fn compute_container_extent(
     root: &SplitNode,
     target_path: &[bool],
     target_dir: SplitDirection,
     viewport: gpui::Size<Pixels>,
-    sidebar_open: bool,
+    sidebar_w: f32,
 ) -> f32 {
-    let sidebar_w = if sidebar_open { SIDEBAR_WIDTH } else { 0.0 };
     let mut w = (f32::from(viewport.width) - sidebar_w).max(100.0);
     let mut h = (f32::from(viewport.height) - TAB_BAR_HEIGHT).max(100.0);
     let mut cursor = root;
@@ -1599,23 +1643,35 @@ impl TermiteWorkspace {
                    is_close: bool| {
             div()
                 .id(id)
+                .group(id)
                 .flex()
                 .items_center()
                 .justify_center()
                 .w(px(40.0))
                 .h_full()
-                .text_color(self.theme.text_secondary)
                 .cursor(CursorStyle::Arrow)
                 .hover(move |s| {
-                    if is_close {
-                        s.bg(gpui::rgb(0xE81123)).text_color(gpui::rgb(0xFFFFFF))
+                    s.bg(if is_close {
+                        gpui::rgb(0xE81123)
                     } else {
-                        s.bg(self.theme.bg_tab_hover)
-                            .text_color(self.theme.text_primary)
-                    }
+                        self.theme.bg_tab_hover
+                    })
                 })
                 .window_control_area(area)
-                .child(svg().size(px(12.0)).data(icon))
+                // `svg()` only paints with its own text color; it does not inherit the button's.
+                .child(
+                    svg()
+                        .size(px(12.0))
+                        .data(icon)
+                        .text_color(self.theme.text_secondary)
+                        .group_hover(id, move |s| {
+                            s.text_color(if is_close {
+                                gpui::rgb(0xFFFFFF)
+                            } else {
+                                self.theme.text_primary
+                            })
+                        }),
+                )
         };
 
         div()
@@ -1840,6 +1896,7 @@ impl TermiteWorkspace {
     }
 
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let sidebar_width = self.visible_sidebar_width(window);
         let left_pad = if cfg!(target_os = "macos") {
             px(76.0)
         } else {
@@ -3175,10 +3232,33 @@ impl TermiteWorkspace {
             }
         };
 
+        let resize_handle = div()
+            .id("sidebar-resize")
+            .absolute()
+            .top_0()
+            .right_0()
+            .h_full()
+            .w(px(5.0))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .when(self.sidebar_drag_offset.is_some(), |el| {
+                el.bg(self.theme.border_focus)
+            })
+            .hover(|s| s.bg(self.theme.border_focus))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.sidebar_drag_offset =
+                        Some(this.visible_sidebar_width(window) - f32::from(ev.position.x));
+                    cx.notify();
+                }),
+            );
+
         div()
+            .relative()
             .flex()
             .flex_col()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(sidebar_width))
             .h_full()
             .flex_shrink_0()
             .bg(self.theme.bg_window)
@@ -3186,6 +3266,7 @@ impl TermiteWorkspace {
             .border_color(self.theme.border_subtle)
             .child(header)
             .child(body)
+            .child(resize_handle)
             .into_any_element()
     }
 
