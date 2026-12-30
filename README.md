@@ -1,78 +1,91 @@
-# Termite
+<p align="center">
+  <img src="assets/termite-icon.png" alt="Termite" width="128" />
+</p>
 
-A fast, GPU-accelerated Warp-style terminal emulator built with **Rust**, **GPUI**, **`alacritty_terminal`**, and **`portable-pty`**.
+<h1 align="center">Termite</h1>
+
+<p align="center">
+  A fast, GPU-accelerated terminal with command blocks, built in Rust.
+</p>
+
+Termite is a terminal emulator for macOS. It groups each command and its output into a block, gives you an editor-like prompt, and renders through [GPUI](https://crates.io/crates/gpui) on Metal. Terminal emulation comes from [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) and the shell runs over [`portable-pty`](https://crates.io/crates/portable-pty).
 
 ## Features
 
-- **Command Blocks & Classic Mode (`⌘⇧M`)**
-  - Groups each command and its output into individual blocks with working directory, duration, exit status, collapsible output, and header icon actions (`Copy Command`, `Copy Output`, `Collapse / Expand`).
-  - Right-click any block for a context menu (**Copy Command**, **Copy Output**, **Insert into Prompt**, **Re-run Command**, **Collapse / Expand Output**).
-  - Automatically switches to a raw GPU terminal grid for full-screen interactive TUI apps (`vim`, `htop`, etc.), or toggle Classic mode manually anytime.
-- **IDE-Style Command Input Editor**
-  - Multi-line input (`⇧Enter` for newline) with syntax highlighting, text selection, clipboard copy/cut/paste, and shell history navigation.
-  - Inline ghost-text + floating autocomplete popup (case-insensitive) for project scripts (`package.json`, `Makefile`), `git` subcommands/branches, CLI flags, filesystem paths, and command history.
-- **Tabs & Recursive Split Panes**
-  - Split panes horizontally (`⌘D`) or vertically (`⌘⇧D`) with draggable split dividers.
-  - Drag any tab onto a pane edge (left, right, top, bottom) to dock/split it into that pane, or drag the empty titlebar space to move the window.
-- **Collapsible Sidebar (`⌘B` / `⌘\`)**
-  - **Tabs:** Switch between open sessions, create tabs, or close tabs.
-  - **Drive:** VS Code-style expandable folder Explorer (with indent guides, extension-colored file icons, parent/refresh toolbar buttons, single-click expand, double-click or hover `cd` to change directory, click file to insert path), plus **Visited Folders**, **Project Scripts**, **Workflows**, and **Notebooks**.
-  - Clickable Git branch switcher in the prompt bar.
-- **Session Persistence & Safe Close Prompt**
-  - Automatically saves open tabs, split layouts/ratios, working directories, view mode, sidebar state, font size, and recent command blocks to `~/.config/termite/session.json` and restores them on relaunch.
-  - Prompts for confirmation (`←` / `→` / `Tab`, `Enter`, `Esc`) before closing the window or quitting (`⌘Q`, red close button, or closing the last tab).
+### Command blocks
+- Each command gets its own block showing the working directory, duration, and exit status.
+- Collapse or expand output, and copy the command or its output from the block header.
+- Right-click a block to copy, insert the command into the prompt, or re-run it.
+- Full-screen apps such as `vim` and `htop` switch to a raw GPU terminal grid automatically. Press `⌘⇧M` to switch to Classic mode yourself.
+- Blocks are tracked through shell integration (OSC 133 / 633 / 7), which Termite bootstraps for zsh.
 
-## Tech Stack
+### Prompt editor
+- Multi-line input (`⇧Enter` for a newline), syntax highlighting, mouse selection, and clipboard support.
+- Shell history navigation.
+- Inline ghost text and a popup of suggestions. Matching is case-insensitive and covers:
+  - scripts from `package.json` and `Makefile`
+  - `git` subcommands and branches
+  - CLI flags
+  - filesystem paths
+  - command history
+- Project metadata is read when the directory changes, so suggestions don't spawn subprocesses as you type.
+- A clickable Git branch switcher sits in the prompt bar.
 
-- **Language:** Rust (2024 edition)
-- **UI & GPU Rendering:** `gpui` `0.3.0` + `gpui_platform` `0.3.0` (`font-kit` / CoreText + Metal on macOS)
-- **Terminal Emulation:** `alacritty_terminal` `0.26.0`
-- **PTY:** `portable-pty` `0.9.0`
-- **Config / Session Storage:** `serde_json` `1.0`
+### Tabs and split panes
+- Split right (`⌘D`) or down (`⌘⇧D`) as many times as you like, and drag the dividers to resize.
+- Drag a tab onto a pane edge to dock it there.
+- Drag empty titlebar space to move the window.
 
-## Building & Running
+### Sidebar (`⌘B` or `⌘\`)
+- **Tabs:** switch, create, and close sessions.
+- **Drive:** a folder explorer with indent guides and file icons. Click to expand, double-click a folder (or use the hover `cd` button) to change directory, and click a file to insert its path. Drive also holds visited folders, project scripts, workflows, and notebooks.
 
-### Prerequisites
+### Session persistence
+- Open tabs, split layouts and ratios, working directories, view mode, sidebar state, font size, and recent blocks are saved to `~/.config/termite/session.json` and restored on launch.
+- Workflows and notebooks are stored in `~/.config/termite/drive.json`.
+- Closing the window, quitting (`⌘Q`), or closing the last tab asks for confirmation first.
 
-- Rust toolchain (`cargo`)
-- macOS with Xcode Command Line Tools (and full **Xcode.app** if precompiling Metal shaders via `--no-default-features`)
+## Getting started
 
-### Development
+### Requirements
+- macOS 12 or later
+- A Rust toolchain with `cargo` (the crate uses the 2024 edition)
+- Xcode Command Line Tools. Full Xcode.app is optional and lets the bundle script precompile Metal shaders.
+
+### Run from source
 
 ```bash
-# Run in development
-cargo run
-
-# Run unit tests
-cargo test
-
-# Type-check all targets
+cargo run              # run in development
+cargo run --release    # run an optimized build
+cargo test             # unit tests
 cargo check --all-targets
 ```
 
-### macOS `.app` Bundle
-
-Build a release `.app` bundle at `target/release/Termite.app`:
+### Build a macOS app bundle
 
 ```bash
 bash scripts/bundle-macos.sh
 open target/release/Termite.app
 ```
 
-`scripts/bundle-macos.sh`:
-- Precompiles Metal shaders (`--no-default-features`) when `/Applications/Xcode.app` is installed.
-- Signs `Termite.app` using a valid code-signing certificate in your Keychain if available (or `TERMITE_SIGN_IDENTITY`), falling back to an ad-hoc signature (`-`).
+The script:
+- builds a release binary, precompiling Metal shaders (`--no-default-features`) when `/Applications/Xcode.app` exists
+- assembles `Termite.app` with `Info.plist` and the icon from `assets/Termite.icns`
+- signs the app with a code-signing identity from your Keychain, or `TERMITE_SIGN_IDENTITY` if set, and falls back to an ad-hoc signature
 
-> **Tip (macOS permissions):** If launching `Termite.app` from Finder prompts for access to `Documents`, `Desktop`, or `Downloads`, grant `Termite.app` **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access**, and sign with a trusted local **Code Signing** certificate so macOS remembers permissions across rebuilds.
+> [!TIP]
+> If Finder launches prompt for access to Documents, Desktop, or Downloads, grant `Termite.app` Full Disk Access under **System Settings → Privacy & Security**. Signing with a trusted local certificate lets macOS remember the permission across rebuilds.
 
-## Keyboard Shortcuts
+## Keyboard shortcuts
 
-Press **`⌘/`** inside Termite anytime to open the shortcuts overlay.
+Press `⌘/` in Termite to see this list in-app.
+
+### Window and panes
 
 | Shortcut | Action |
 | --- | --- |
 | `⌘T` | New tab |
-| `⌘W` | Close active pane (or prompt on last tab) |
+| `⌘W` | Close active pane (confirms on the last tab) |
 | `⌘D` / `⌘⇧D` | Split right / split down |
 | `⌘]` / `⌘[` | Focus next / previous pane |
 | `⌘⇧]` / `⌘⇧[` | Next / previous tab |
@@ -80,38 +93,56 @@ Press **`⌘/`** inside Termite anytime to open the shortcuts overlay.
 | `⌘B` or `⌘\` | Toggle sidebar |
 | `⌘⇧M` | Toggle Blocks / Classic view |
 | `⌘K` | Clear blocks |
-| `⌘=` / `⌘-` / `⌘0` | Zoom in / zoom out / reset font size |
-| `⌘/` | Toggle shortcuts modal |
-| `⌘Q` | Quit Termite (with confirmation) |
-| `↑` / `↓` | Pick autocomplete suggestion or history |
-| `Tab` / `→` / `Enter` | Accept picked suggestion (`Tab` / `→`) or run command |
-| `⇧Enter` | Insert newline in prompt |
-| `Esc` | Dismiss suggestions or close modal |
+| `⌘=` / `⌘-` / `⌘0` | Zoom in / out / reset |
+| `⌘/` | Show shortcuts |
+| `⌘Q` | Quit (with confirmation) |
 
-## Project Structure
+### Prompt
+
+| Shortcut | Action |
+| --- | --- |
+| `Enter` | Run command |
+| `⇧Enter` | Insert newline |
+| `Tab` / `→` | Accept suggestion |
+| `↑` / `↓`, `⌃P` / `⌃N` | Previous / next suggestion or history entry |
+| `Esc` | Dismiss suggestions |
+| `⌃C` | Interrupt |
+| `⌃L` | Clear |
+| `⌥←` / `⌥→` | Move by word |
+| `⌘←` / `⌘→` | Start / end of line |
+| `⌥⌫` / `⌘⌫` | Delete word / delete to line start |
+| `⌘A`, `⌘C`, `⌘X`, `⌘V` | Select all, copy, cut, paste |
+
+Add `⇧` to any movement key to extend the selection.
+
+## Project layout
 
 ```text
 src/
-  main.rs              # Window configuration, Metal/GPUI bootstrap, keybindings
-  workspace.rs         # Tabs, split tree UI, sidebar, Explorer view, modals
-  pane.rs              # TerminalPane combining Blocks view, Classic canvas, context menu
-  input_editor.rs      # Multi-line prompt editor, syntax highlighting, history, popups
-  completions.rs       # Case-insensitive project/git/path/command completions
-  terminal_engine.rs   # PTY + alacritty_terminal + OSC command block lifecycle
-  terminal_canvas.rs   # Direct GPU grid canvas for Classic & alt-screen modes
-  osc.rs               # OSC 133 / 633 / 7 shell integration parser
-  shell_integration.rs # ZDOTDIR zsh integration & Finder UTF-8 locale setup
-  key_encoding.rs      # Terminal keystroke encoding for raw PTY mode
-  split_tree.rs        # Recursive horizontal/vertical split layout tree
-  drive.rs             # Termite Drive workflows, notebooks, recent folders, tree builder
-  session.rs           # Workspace & block history persistence (session.json)
-  theme.rs             # Dark frosted theme & tooltip helpers
-  assets.rs            # Embedded SVG icons
-scripts/
-  bundle-macos.sh      # Release build, Info.plist generation, and codesign script
+  main.rs              Window setup, GPUI bootstrap, key bindings
+  workspace.rs         Tabs, split layout, sidebar, explorer, modals
+  pane.rs              Terminal pane: Blocks view, Classic canvas, context menu
+  split_tree.rs        Binary tree for recursive splits
+  input_editor.rs      Multi-line prompt editor, highlighting, history, popups
+  completions.rs       Project, git, path, and history completions
+  terminal_engine.rs   PTY + alacritty_terminal + command block lifecycle
+  terminal_canvas.rs   GPU terminal grid renderer
+  key_encoding.rs      Keystrokes to PTY byte sequences
+  osc.rs               Streaming OSC 133 / 633 scanner
+  shell_integration.rs Shell detection and zsh integration bootstrap
+  session.rs           Session save and restore
+  drive.rs             Workflows, notebooks, project script discovery
+  theme.rs             Color palette and ANSI color resolution
+  assets.rs            Embedded SVG icons
+assets/                App icon (PNG, SVG, ICNS)
+scripts/bundle-macos.sh  Builds and signs Termite.app
 ```
 
-## Config & Data Files
+## Built with
 
-- `~/.config/termite/drive.json` — Saved workflows, notebooks, and visited folders
-- `~/.config/termite/session.json` — Saved tabs, split layouts, working directories, and recent command blocks
+| Crate | Purpose |
+| --- | --- |
+| `gpui`, `gpui_platform` | UI and GPU rendering (CoreText and Metal on macOS) |
+| `alacritty_terminal` | Terminal emulation |
+| `portable-pty` | Pseudo-terminal handling |
+| `serde_json` | Session and Drive storage |

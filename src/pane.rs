@@ -1,4 +1,4 @@
-//! Single terminal pane view combining Warp Blocks mode, raw GPU Classic/Alt-Screen mode,
+//! Single terminal pane view combining Blocks mode, raw GPU Classic/Alt-Screen mode,
 //! automatic focus handoff, and the multi-line CommandInput editor.
 
 use std::path::Path;

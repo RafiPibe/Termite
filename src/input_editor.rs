@@ -1,4 +1,4 @@
-//! Warp-style multi-line command input editor with syntax highlighting,
+//! Multi-line command input editor with syntax highlighting,
 //! context-aware autocomplete + inline ghost text, mouse selection, IME, and zsh history.
 
 use std::ops::Range;
@@ -1541,14 +1541,14 @@ fn load_zsh_history(max_entries: usize) -> Vec<String> {
     parse_zsh_history(&raw, max_entries)
 }
 
-fn previous_grapheme(s: &str, offset: usize) -> usize {
+pub(crate) fn previous_grapheme(s: &str, offset: usize) -> usize {
     s.grapheme_indices(true)
         .rev()
         .find_map(|(idx, _)| (idx < offset).then_some(idx))
         .unwrap_or(0)
 }
 
-fn next_grapheme(s: &str, offset: usize) -> usize {
+pub(crate) fn next_grapheme(s: &str, offset: usize) -> usize {
     s.grapheme_indices(true)
         .find_map(|(idx, _)| (idx > offset).then_some(idx))
         .unwrap_or(s.len())
@@ -1591,14 +1591,14 @@ pub fn next_word_boundary(s: &str, offset: usize) -> usize {
     s.len()
 }
 
-fn line_start_offset(s: &str, offset: usize) -> usize {
+pub(crate) fn line_start_offset(s: &str, offset: usize) -> usize {
     s[..offset.min(s.len())]
         .rfind('\n')
         .map(|i| i + 1)
         .unwrap_or(0)
 }
 
-fn line_end_offset(s: &str, offset: usize) -> usize {
+pub(crate) fn line_end_offset(s: &str, offset: usize) -> usize {
     let start = offset.min(s.len());
     s[start..]
         .find('\n')
@@ -1606,7 +1606,7 @@ fn line_end_offset(s: &str, offset: usize) -> usize {
         .unwrap_or(s.len())
 }
 
-fn advance_chars(s: &str, line_start: usize, line_end: usize, col: usize) -> usize {
+pub(crate) fn advance_chars(s: &str, line_start: usize, line_end: usize, col: usize) -> usize {
     s[line_start..line_end]
         .char_indices()
         .nth(col)

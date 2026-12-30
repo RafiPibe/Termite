@@ -1,4 +1,4 @@
-//! Context-aware command autocomplete and inline ghost suggestions (Warp-style).
+//! Context-aware command autocomplete and inline ghost suggestions.
 //!
 //! Reads project metadata (`package.json`, `Makefile`, `.git/refs/heads`) lazily
 //! when CWD changes so per-keystroke suggestions stay instant with zero subprocess spawns.

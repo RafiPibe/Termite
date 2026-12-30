@@ -17,6 +17,7 @@ use crate::assets::{
 };
 use crate::completions::ProjectContext;
 use crate::drive::{DirEntryItem, DriveStore, ExplorerTreeRow};
+use crate::markdown_editor::{MarkdownPane, MarkdownPaneEvent};
 use crate::pane::{PaneEvent, PaneViewMode, TerminalPane};
 use crate::session::{SavedSession, SavedTab};
 use crate::split_tree::{CloseResult, PaneId, SplitDirection, SplitNode};
@@ -155,6 +156,7 @@ pub struct TermiteWorkspace {
     open_notebook_id: Option<u64>,
     tab_drag: Option<TabDrag>,
     shortcuts_open: bool,
+    open_markdown: Option<Entity<MarkdownPane>>,
     close_prompt: Option<ClosePrompt>,
     close_prompt_focus: FocusHandle,
     close_confirmed: bool,
@@ -180,6 +182,7 @@ impl TermiteWorkspace {
             open_notebook_id: None,
             tab_drag: None,
             shortcuts_open: false,
+            open_markdown: None,
             close_prompt: None,
             close_prompt_focus: cx.focus_handle(),
             close_confirmed: false,
@@ -367,6 +370,70 @@ impl TermiteWorkspace {
         }
     }
 
+    fn open_markdown_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let font_size = self.font_size;
+        let theme = self.theme;
+        let md = cx.new(|cx| MarkdownPane::open(path, theme, font_size, cx));
+        cx.subscribe(&md, |ws, _md, event: &MarkdownPaneEvent, cx| match event {
+            MarkdownPaneEvent::CloseRequested => {
+                ws.open_markdown = None;
+                if let Some(pane) = ws.active_pane_entity() {
+                    pane.update(cx, |p, _| p.request_focus());
+                }
+                cx.notify();
+            }
+            MarkdownPaneEvent::RunCommand(cmd) => {
+                ws.open_markdown = None;
+                ws.run_in_active_pane(cmd, cx);
+                cx.notify();
+            }
+            MarkdownPaneEvent::InsertPath(path_str) => {
+                ws.open_markdown = None;
+                ws.insert_in_active_pane(&escape_shell_arg(path_str), cx);
+                cx.notify();
+            }
+            MarkdownPaneEvent::Saved => {
+                ws.drive_dir_cache.clear();
+                cx.notify();
+            }
+        })
+        .detach();
+        let fh = md.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_markdown = Some(md);
+        cx.notify();
+    }
+
+    fn create_markdown_file(
+        &mut self,
+        base_dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if base_dir.is_empty() {
+            return;
+        }
+        let dir = Path::new(base_dir);
+        let mut candidate = dir.join("notes.md");
+        if candidate.exists() {
+            let mut n = 2usize;
+            while dir.join(format!("notes-{n}.md")).exists() {
+                n += 1;
+            }
+            candidate = dir.join(format!("notes-{n}.md"));
+        }
+        let template = "# Notes\n\nWrite your markdown here...\n";
+        let _ = std::fs::write(&candidate, template);
+        self.drive_dir_cache.clear();
+        self.drive_selected_path = Some(candidate.to_string_lossy().into_owned());
+        self.open_markdown_file(candidate, window, cx);
+    }
+
     pub fn on_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.close_confirmed {
             self.save_session(cx);
@@ -437,9 +504,19 @@ impl TermiteWorkspace {
     }
 
     fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx >= self.tabs.len() || idx == self.active_tab {
+        if idx >= self.tabs.len() {
             return;
         }
+        if idx == self.active_tab {
+            if self.open_markdown.take().is_some() {
+                if let Some(pane) = self.active_pane_entity() {
+                    pane.update(cx, |p, _| p.request_focus());
+                }
+                cx.notify();
+            }
+            return;
+        }
+        self.open_markdown = None;
         if let Some(prev_tab) = self.tabs.get(self.active_tab) {
             if let Some(prev_pane) = prev_tab.panes.get(&prev_tab.active_pane) {
                 prev_pane.update(cx, |p, cx| p.set_active(false, cx));
@@ -1348,6 +1425,13 @@ fn explorer_file_icon_color(name: &str, theme: &Theme) -> Rgba {
     }
 }
 
+fn is_markdown_filename(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
 fn compute_container_extent(
     root: &SplitNode,
     target_path: &[bool],
@@ -2104,6 +2188,35 @@ impl TermiteWorkspace {
                                             .gap(px(2.0))
                                             .child(
                                                 div()
+                                                    .id("drive-new-md")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .px(px(5.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .font_family(mono_font_family())
+                                                    .text_size(px(10.0))
+                                                    .text_color(gpui::rgb(0x93C5FD))
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .hover(|s| s.bg(gpui::rgba(0xFFFFFF18)))
+                                                    .tooltip(hint_tooltip("New Markdown File", None))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener({
+                                                        let dir = active_cwd.clone();
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.create_markdown_file(
+                                                                &dir, window, cx,
+                                                            );
+                                                        }
+                                                    }))
+                                                    .child("+.md"),
+                                            )
+                                            .child(
+                                                div()
                                                     .id("drive-cd-up")
                                                     .flex()
                                                     .items_center()
@@ -2178,7 +2291,9 @@ impl TermiteWorkspace {
                                     .map(|p| p.to_string_lossy().into_owned())
                                     .unwrap_or_else(|_| row.name.clone());
                                 let insert_arg = escape_shell_arg(&rel_path);
+                                let insert_arg_btn = insert_arg.clone();
                                 let is_dir = row.is_dir;
+                                let is_md = !is_dir && is_markdown_filename(&row.name);
                                 let is_expanded = row.is_expanded;
                                 let is_selected =
                                     self.drive_selected_path.as_deref() == Some(row_path.as_str());
@@ -2276,12 +2391,14 @@ impl TermiteWorkspace {
                                     .tooltip(hint_tooltip(
                                         if is_dir {
                                             "Click to expand · Double-click to cd"
+                                        } else if is_md {
+                                            "Click to open Markdown Reader & Editor"
                                         } else {
                                             "Click to insert path into prompt"
                                         },
                                         None,
                                     ))
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                         this.drive_selected_path = Some(row_path_click.clone());
                                         if is_dir {
                                             let is_double = matches!(
@@ -2297,6 +2414,12 @@ impl TermiteWorkspace {
                                                 }
                                                 cx.notify();
                                             }
+                                        } else if is_md {
+                                            this.open_markdown_file(
+                                                PathBuf::from(&row_path_click),
+                                                window,
+                                                cx,
+                                            );
                                         } else {
                                             this.insert_in_active_pane(&insert_arg, cx);
                                             cx.notify();
@@ -2351,6 +2474,35 @@ impl TermiteWorkspace {
                                                 this.run_in_active_pane(&cd_cmd_btn, cx);
                                             }))
                                             .child("cd"),
+                                    );
+                                } else if is_md {
+                                    row_el = row_el.child(
+                                        div()
+                                            .id(("drive-row-md-insert", idx as u64))
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(gpui::rgba(0xFFFFFF18))
+                                            .font_family(mono_font_family())
+                                            .text_size(px(9.5))
+                                            .text_color(self.theme.text_secondary)
+                                            .opacity(0.0)
+                                            .group_hover(group_name, |s| s.opacity(1.0))
+                                            .hover(|s| {
+                                                s.bg(self.theme.accent)
+                                                    .text_color(gpui::rgb(0xFFFFFF))
+                                            })
+                                            .tooltip(hint_tooltip("Insert Path into Prompt", None))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_markdown = None;
+                                                this.insert_in_active_pane(&insert_arg_btn, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(">_"),
                                     );
                                 }
 
@@ -3047,7 +3199,9 @@ impl Render for TermiteWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(cx));
         let tab_bar = self.render_tab_bar(cx);
-        let body = if let Some((root, panes, active_pane)) = self.tabs.get(self.active_tab).map(|tab| {
+        let body = if let Some(md) = &self.open_markdown {
+            md.clone().into_any_element()
+        } else if let Some((root, panes, active_pane)) = self.tabs.get(self.active_tab).map(|tab| {
             (tab.root.clone(), tab.panes.clone(), tab.active_pane)
         }) {
             let has_multiple = root.pane_count() > 1;

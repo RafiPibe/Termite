@@ -1,10 +1,12 @@
-//! Termite — Fast cross-platform Warp-style GPU terminal built with Rust + GPUI.
+//! Termite — Fast cross-platform GPU-accelerated terminal built with Rust + GPUI.
 
 mod assets;
 mod completions;
 mod drive;
 mod input_editor;
 mod key_encoding;
+mod markdown;
+mod markdown_editor;
 mod osc;
 mod pane;
 mod session;
@@ -103,7 +105,7 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
         KeyBinding::new("cmd-q", Quit, None),
-        // Warp-style CommandInput editor bindings
+        // CommandInput editor bindings
         KeyBinding::new("tab", AcceptSuggestion, Some("CommandInput")),
         KeyBinding::new("ctrl-n", NextSuggestion, Some("CommandInput")),
         KeyBinding::new("ctrl-p", PrevSuggestion, Some("CommandInput")),

@@ -1,4 +1,4 @@
-//! Core PTY + alacritty_terminal + Warp CommandBlock engine.
+//! Core PTY + alacritty_terminal + CommandBlock engine.
 
 use std::io::{Read, Write};
 use std::path::Path;
