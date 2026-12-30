@@ -181,7 +181,6 @@ scripts/
   bundle-linux.sh      Builds Linux tarball, optional ~/.local install, and .deb
   bundle-windows.ps1   Builds Windows zip and optional LocalAppData install
 .github/workflows/
-  ci.yml               Cross-platform check, test, and package workflow
   release.yml          Tag-triggered release build for macOS, Linux, and Windows
 build.rs               Embeds Windows icon and version info resource
 ```
