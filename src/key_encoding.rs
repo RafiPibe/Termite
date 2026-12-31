@@ -1,6 +1,45 @@
 //! Translates GPUI keystrokes into raw PTY byte sequences.
 
-use gpui::Keystroke;
+use gpui::{Keystroke, Modifiers};
+
+/// Encodes a mouse click, release, motion, or wheel event in SGR (`\x1b[<b;x;yM/m`)
+/// or legacy X10 (`\x1b[Mbxy`) format for TUI apps with mouse reporting enabled.
+pub fn encode_mouse_event(
+    button: u8,
+    col: usize,
+    row: usize,
+    pressed: bool,
+    modifiers: Modifiers,
+    sgr: bool,
+) -> Option<Vec<u8>> {
+    let mut mod_bits = 0u8;
+    if modifiers.shift {
+        mod_bits |= 4;
+    }
+    if modifiers.alt {
+        mod_bits |= 8;
+    }
+    if modifiers.control {
+        mod_bits |= 16;
+    }
+    if sgr {
+        let cb = button | mod_bits;
+        let suffix = if pressed { 'M' } else { 'm' };
+        Some(format!("\x1b[<{cb};{};{}{suffix}", col + 1, row + 1).into_bytes())
+    } else if col < 223 && row < 223 {
+        let cb = if pressed { button | mod_bits } else { 3 | mod_bits };
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            cb.saturating_add(32),
+            (col as u8).saturating_add(33),
+            (row as u8).saturating_add(33),
+        ])
+    } else {
+        None
+    }
+}
 
 pub fn encode_keystroke(ks: &Keystroke, app_cursor_mode: bool) -> Option<Vec<u8>> {
     // Let macOS Command shortcuts pass through to GPUI app bindings.
@@ -65,10 +104,10 @@ pub fn encode_keystroke(ks: &Keystroke, app_cursor_mode: bool) -> Option<Vec<u8>
         _ => {}
     }
 
-    if ctrl {
-        if let Some(byte) = encode_ctrl_byte(key) {
-            return Some(if alt { vec![0x1b, byte] } else { vec![byte] });
-        }
+    if ctrl
+        && let Some(byte) = encode_ctrl_byte(key)
+    {
+        return Some(if alt { vec![0x1b, byte] } else { vec![byte] });
     }
 
     if alt {
@@ -78,19 +117,19 @@ pub fn encode_keystroke(ks: &Keystroke, app_cursor_mode: bool) -> Option<Vec<u8>
             out.extend_from_slice(key.as_bytes());
             return Some(out);
         }
-        if let Some(ch) = ks.key_char.as_deref() {
-            if !ch.is_empty() {
-                let mut out = vec![0x1b];
-                out.extend_from_slice(ch.as_bytes());
-                return Some(out);
-            }
+        if let Some(ch) = ks.key_char.as_deref()
+            && !ch.is_empty()
+        {
+            let mut out = vec![0x1b];
+            out.extend_from_slice(ch.as_bytes());
+            return Some(out);
         }
     }
 
-    if let Some(ch) = ks.key_char.as_deref() {
-        if !ch.is_empty() {
-            return Some(ch.as_bytes().to_vec());
-        }
+    if let Some(ch) = ks.key_char.as_deref()
+        && !ch.is_empty()
+    {
+        return Some(ch.as_bytes().to_vec());
     }
 
     if key.chars().count() == 1 {
@@ -261,5 +300,36 @@ mod tests {
             encode_keystroke(&ks("a", Some("é"), Modifiers::default()), false),
             Some("é".as_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn encodes_mouse_sgr_and_legacy_x10() {
+        let none = Modifiers::default();
+        assert_eq!(
+            encode_mouse_event(0, 4, 9, true, none, true),
+            Some(b"\x1b[<0;5;10M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(0, 4, 9, false, none, true),
+            Some(b"\x1b[<0;5;10m".to_vec())
+        );
+        let shift_ctrl = Modifiers {
+            shift: true,
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_mouse_event(64, 0, 0, true, shift_ctrl, true),
+            Some(b"\x1b[<84;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(0, 0, 0, true, none, false),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_event(0, 0, 0, false, none, false),
+            Some(vec![0x1b, b'[', b'M', 35, 33, 33])
+        );
+        assert_eq!(encode_mouse_event(0, 223, 0, true, none, false), None);
     }
 }

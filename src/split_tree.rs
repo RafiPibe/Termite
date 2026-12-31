@@ -1,8 +1,11 @@
 //! Binary tree layout for recursive horizontal/vertical split panes.
 
+use serde::{Deserialize, Serialize};
+
 pub type PaneId = u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SplitDirection {
     /// Side-by-side (left | right).
     Horizontal,
@@ -17,7 +20,8 @@ pub enum CloseResult {
     NotFound,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "SplitNodeWire", into = "SplitNodeWire")]
 pub enum SplitNode {
     Leaf(PaneId),
     Split {
@@ -26,6 +30,58 @@ pub enum SplitNode {
         first: Box<SplitNode>,
         second: Box<SplitNode>,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum SplitNodeWire {
+    Leaf {
+        id: PaneId,
+    },
+    Split {
+        direction: SplitDirection,
+        ratio: f32,
+        first: Box<SplitNodeWire>,
+        second: Box<SplitNodeWire>,
+    },
+}
+
+impl From<SplitNode> for SplitNodeWire {
+    fn from(node: SplitNode) -> Self {
+        match node {
+            SplitNode::Leaf(id) => Self::Leaf { id },
+            SplitNode::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => Self::Split {
+                direction,
+                ratio,
+                first: Box::new((*first).into()),
+                second: Box::new((*second).into()),
+            },
+        }
+    }
+}
+
+impl From<SplitNodeWire> for SplitNode {
+    fn from(wire: SplitNodeWire) -> Self {
+        match wire {
+            SplitNodeWire::Leaf { id } => Self::Leaf(id),
+            SplitNodeWire::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => Self::Split {
+                direction,
+                ratio: ratio.clamp(MIN_RATIO, MAX_RATIO),
+                first: Box::new((*first).into()),
+                second: Box::new((*second).into()),
+            },
+        }
+    }
 }
 
 const MIN_RATIO: f32 = 0.15;

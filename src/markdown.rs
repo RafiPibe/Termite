@@ -27,6 +27,27 @@ pub struct MdListItem {
     pub inlines: Vec<MdInline>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MdCalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl MdCalloutKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            MdCalloutKind::Note => "NOTE",
+            MdCalloutKind::Tip => "TIP",
+            MdCalloutKind::Important => "IMPORTANT",
+            MdCalloutKind::Warning => "WARNING",
+            MdCalloutKind::Caution => "CAUTION",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum MdBlock {
     Heading {
@@ -49,6 +70,10 @@ pub enum MdBlock {
         code: String,
     },
     Blockquote(Vec<MdBlock>),
+    Callout {
+        kind: MdCalloutKind,
+        blocks: Vec<MdBlock>,
+    },
     List {
         ordered: bool,
         items: Vec<MdListItem>,
@@ -58,6 +83,39 @@ pub enum MdBlock {
         rows: Vec<Vec<Vec<MdInline>>>,
     },
     ThematicBreak,
+}
+
+pub fn heading_slug(inlines: &[MdInline]) -> String {
+    let mut raw = String::new();
+    fn collect(nodes: &[MdInline], out: &mut String) {
+        for n in nodes {
+            match n {
+                MdInline::Text(s) | MdInline::Code(s) => out.push_str(s),
+                MdInline::Bold(c)
+                | MdInline::Italic(c)
+                | MdInline::Strike(c)
+                | MdInline::Link { children: c, .. } => collect(c, out),
+            }
+        }
+    }
+    collect(inlines, &mut raw);
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                slug.push(lc);
+            }
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,7 +204,7 @@ fn parse_block_lines(lines: &[&str]) -> Vec<MdBlock> {
             continue;
         }
 
-        // Blockquote (> ...)
+        // Blockquote (> ...) or GitHub alert callout (> [!TIP])
         if trimmed.starts_with('>') {
             let mut inner_lines = Vec::new();
             while i < lines.len() {
@@ -158,7 +216,16 @@ fn parse_block_lines(lines: &[&str]) -> Vec<MdBlock> {
                     break;
                 }
             }
-            blocks.push(MdBlock::Blockquote(parse_block_lines(&inner_lines)));
+            if let Some(first) = inner_lines.first()
+                && let Some(kind) = parse_callout_marker(first.trim())
+            {
+                blocks.push(MdBlock::Callout {
+                    kind,
+                    blocks: parse_block_lines(&inner_lines[1..]),
+                });
+            } else {
+                blocks.push(MdBlock::Blockquote(parse_block_lines(&inner_lines)));
+            }
             continue;
         }
 
@@ -398,19 +465,50 @@ fn extract_html_attr(tag: &str, attr: &str) -> Option<String> {
     }
 }
 
+fn parse_callout_marker(trimmed: &str) -> Option<MdCalloutKind> {
+    match trimmed.to_ascii_uppercase().as_str() {
+        "[!NOTE]" => Some(MdCalloutKind::Note),
+        "[!TIP]" => Some(MdCalloutKind::Tip),
+        "[!IMPORTANT]" => Some(MdCalloutKind::Important),
+        "[!WARNING]" => Some(MdCalloutKind::Warning),
+        "[!CAUTION]" => Some(MdCalloutKind::Caution),
+        _ => None,
+    }
+}
+
 fn strip_simple_html_tags(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
     while let Some(lt) = rest.find('<') {
         out.push_str(&rest[..lt]);
-        if let Some(gt) = rest[lt..].find('>') {
-            let tag = rest[lt..=lt + gt].to_ascii_lowercase();
+        let after_lt = &rest[lt..];
+        let lower_after = after_lt.to_ascii_lowercase();
+        if lower_after.starts_with("<a ")
+            && let Some(open_gt) = after_lt.find('>')
+            && let Some(close_rel) = lower_after[open_gt + 1..].find("</a>")
+        {
+            let open_tag = &after_lt[..=open_gt];
+            let inner = strip_simple_html_tags(&after_lt[open_gt + 1..open_gt + 1 + close_rel]);
+            if let Some(href) = extract_html_attr(open_tag, "href") {
+                out.push('[');
+                out.push_str(&inner);
+                out.push_str("](");
+                out.push_str(&href);
+                out.push(')');
+            } else {
+                out.push_str(&inner);
+            }
+            rest = &after_lt[open_gt + 1 + close_rel + 4..];
+            continue;
+        }
+        if let Some(gt) = after_lt.find('>') {
+            let tag = after_lt[..=gt].to_ascii_lowercase();
             if tag.starts_with("<br") {
                 out.push(' ');
             }
-            rest = &rest[lt + gt + 1..];
+            rest = &after_lt[gt + 1..];
         } else {
-            out.push_str(&rest[lt..]);
+            out.push_str(after_lt);
             rest = "";
             break;
         }
@@ -565,14 +663,14 @@ pub fn parse_inlines(input: &str) -> Vec<MdInline> {
         }
 
         // Inline code (`...`)
-        if b == b'`' {
-            if let Some(rel_end) = input[i + 1..].find('`') {
-                flush_buf(&mut buf, &mut out);
-                let code = input[i + 1..i + 1 + rel_end].to_string();
-                out.push(MdInline::Code(code));
-                i = i + 1 + rel_end + 1;
-                continue;
-            }
+        if b == b'`'
+            && let Some(rel_end) = input[i + 1..].find('`')
+        {
+            flush_buf(&mut buf, &mut out);
+            let code = input[i + 1..i + 1 + rel_end].to_string();
+            out.push(MdInline::Code(code));
+            i = i + 1 + rel_end + 1;
+            continue;
         }
 
         // Link ([text](url)) or image (![alt](url))
@@ -688,12 +786,55 @@ fn parse_link_at(input: &str, start: usize) -> Option<(String, String, usize)> {
     } else {
         start
     };
-    let close_bracket = bracket_start + 1 + input[bracket_start + 1..].find(']')?;
+    let bytes = input.as_bytes();
+    let mut b_depth = 0usize;
+    let mut close_bracket = None;
+    let mut i = bracket_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                b_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                b_depth = b_depth.saturating_sub(1);
+                if b_depth == 0 {
+                    close_bracket = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let close_bracket = close_bracket?;
     if !input[close_bracket + 1..].starts_with('(') {
         return None;
     }
     let url_start = close_bracket + 2;
-    let close_paren = url_start + input[url_start..].find(')')?;
+    let mut p_depth = 1usize;
+    let mut close_paren = None;
+    let mut j = url_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'(' => {
+                p_depth += 1;
+                j += 1;
+            }
+            b')' => {
+                p_depth -= 1;
+                if p_depth == 0 {
+                    close_paren = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    let close_paren = close_paren?;
     let label = input[bracket_start + 1..close_bracket].to_string();
     let url = input[url_start..close_paren].trim().to_string();
     Some((label, url, close_paren + 1))
@@ -982,5 +1123,64 @@ Powered by [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal).
         } else {
             panic!("expected paragraph with code link");
         }
+    }
+
+    #[test]
+    fn parses_callouts_nested_links_html_anchors_and_slugs() {
+        let md = "\
+> [!TIP]
+> Grant Full Disk Access.
+
+> [!WARNING]
+> Check this line.
+
+Read [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) and [![badge](b.png)](https://example.com).
+
+<p align=\"center\"><a href=\"https://termite.dev\">Termite Home</a></p>
+";
+        let blocks = parse_markdown(md);
+        assert!(matches!(
+            &blocks[0],
+            MdBlock::Callout {
+                kind: MdCalloutKind::Tip,
+                blocks: inner
+            } if !inner.is_empty()
+        ));
+        assert!(matches!(
+            &blocks[1],
+            MdBlock::Callout {
+                kind: MdCalloutKind::Warning,
+                ..
+            }
+        ));
+        if let MdBlock::Paragraph { inlines, .. } = &blocks[2] {
+            assert!(matches!(
+                &inlines[1],
+                MdInline::Link { url, .. }
+                if url == "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+            ));
+            assert!(matches!(
+                &inlines[3],
+                MdInline::Link { url, .. } if url == "https://example.com"
+            ));
+        } else {
+            panic!("expected paragraph with nested links");
+        }
+        if let MdBlock::Paragraph {
+            centered: true,
+            inlines,
+        } = &blocks[3]
+        {
+            assert!(matches!(
+                &inlines[0],
+                MdInline::Link { url, .. } if url == "https://termite.dev"
+            ));
+        } else {
+            panic!("expected centered html anchor paragraph");
+        }
+        assert_eq!(
+            heading_slug(&parse_inlines("Getting Started (`macOS` & Linux)!")),
+            "getting-started-macos-linux"
+        );
     }
 }

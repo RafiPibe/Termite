@@ -1,5 +1,8 @@
 //! Interactive Markdown reader, live split preview, and full multi-line editor (`MarkdownPane`).
 
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -13,11 +16,14 @@ use gpui::{
 };
 
 use crate::assets::{CHECK_SVG, COPY_SVG, FILE_SVG, PLAY_SVG};
-use crate::input_editor::{
-    advance_chars, line_end_offset, line_start_offset, next_grapheme, next_word_boundary,
-    previous_grapheme, previous_word_boundary,
+use crate::text_buffer::{
+    advance_chars, compute_marked_selection_utf8, cursor_offset as buf_cursor_offset,
+    line_end_offset, line_start_offset, next_grapheme, next_word_boundary, normalize_line_endings,
+    previous_grapheme, previous_word_boundary, select_to_offset, utf8_offset_to_utf16,
+    utf8_range_from_utf16, utf8_range_to_utf16,
 };
-use crate::markdown::{MdBlock, MdInline, inlines_to_styled_text, parse_markdown};
+use crate::markdown::{MdBlock, MdCalloutKind, MdInline, heading_slug, inlines_to_styled_text, parse_markdown};
+use crate::pane::{find_case_insensitive_ranges, overlay_run_backgrounds};
 use crate::platform::shortcuts;
 use crate::theme::{Theme, hint_tooltip, mono_font_family, shorten_home, ui_font_family};
 
@@ -32,7 +38,10 @@ pub enum MdViewMode {
 pub enum MarkdownPaneEvent {
     CloseRequested,
     RunCommand(String),
+    InsertCommand(String),
     InsertPath(String),
+    OpenFile(PathBuf),
+    ToggleSideBySide,
     Saved,
 }
 
@@ -62,8 +71,15 @@ pub struct MarkdownPane {
     copied_code_idx: Option<usize>,
     saved_flash: bool,
     save_error: Option<String>,
+    read_error: Option<String>,
+    find_open: bool,
+    find_query: String,
+    find_focus: FocusHandle,
+    find_match_idx: usize,
+    side_by_side: bool,
     content_epoch: u64,
     cached_blocks: (u64, Vec<MdBlock>),
+    line_shape_cache: HashMap<(u64, u32), ShapedLine>,
 }
 
 impl EventEmitter<MarkdownPaneEvent> for MarkdownPane {}
@@ -76,13 +92,20 @@ impl Focusable for MarkdownPane {
 
 impl MarkdownPane {
     pub fn open(path: PathBuf, theme: Theme, font_size: f32, cx: &mut Context<Self>) -> Self {
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let initial_mode = if content.trim().is_empty() {
+        let (content, read_error) = match std::fs::read_to_string(&path) {
+            Ok(text) => (text, None),
+            Err(err) => (String::new(), Some(err.to_string())),
+        };
+        let initial_mode = if read_error.is_none() && content.trim().is_empty() {
             MdViewMode::Edit
         } else {
             MdViewMode::Preview
         };
-        let initial_blocks = parse_markdown(&content);
+        let initial_blocks = if read_error.is_none() {
+            parse_markdown(&content)
+        } else {
+            Vec::new()
+        };
         Self {
             path,
             saved_content: content.clone(),
@@ -103,16 +126,338 @@ impl MarkdownPane {
             copied_code_idx: None,
             saved_flash: false,
             save_error: None,
+            read_error,
+            find_open: false,
+            find_query: String::new(),
+            find_focus: cx.focus_handle(),
+            find_match_idx: 0,
+            side_by_side: true,
             content_epoch: 1,
             cached_blocks: (1, initial_blocks),
+            line_shape_cache: HashMap::new(),
         }
     }
 
+    pub fn set_side_by_side(&mut self, side: bool, cx: &mut Context<Self>) {
+        if self.side_by_side != side {
+            self.side_by_side = side;
+            cx.notify();
+        }
+    }
+
+    pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        if (self.font_size - font_size).abs() > 0.01 {
+            self.line_shape_cache.clear();
+        }
+        self.font_size = font_size;
+        cx.notify();
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.line_shape_cache.clear();
+        cx.notify();
+    }
+
+    pub fn invalidate_font_cache(&mut self, cx: &mut Context<Self>) {
+        self.line_shape_cache.clear();
+        cx.notify();
+    }
+
+    fn handle_link_click(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.starts_with("https://") || url.starts_with("http://") {
+            cx.open_url(url);
+            return;
+        }
+        if let Some(slug) = url.strip_prefix('#') {
+            let target = slug.to_ascii_lowercase();
+            let blocks = if self.cached_blocks.0 == self.content_epoch {
+                &self.cached_blocks.1
+            } else {
+                self.cached_blocks = (self.content_epoch, parse_markdown(&self.content));
+                &self.cached_blocks.1
+            };
+            let mut y = 0.0f32;
+            for block in blocks {
+                if let MdBlock::Heading { level, inlines, .. } = block {
+                    if heading_slug(inlines) == target {
+                        self.preview_scroll.set_offset(point(px(0.0), px(-y)));
+                        cx.notify();
+                        return;
+                    }
+                    y += match level {
+                        1 => 46.0,
+                        2 => 40.0,
+                        _ => 32.0,
+                    };
+                } else {
+                    y += 42.0;
+                }
+            }
+            return;
+        }
+        let rel = url.split('#').next().unwrap_or(url);
+        let p = PathBuf::from(rel);
+        let candidate = if p.is_absolute() {
+            p
+        } else {
+            self.path
+                .parent()
+                .map(|parent| parent.join(&p))
+                .unwrap_or(p)
+        };
+        if candidate.is_file()
+            && candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+        {
+            cx.emit(MarkdownPaneEvent::OpenFile(candidate));
+        }
+    }
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = true;
+        self.find_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn jump_to_find_match(&mut self) {
+        let matches = find_case_insensitive_ranges(&self.content, &self.find_query);
+        if matches.is_empty() {
+            self.find_match_idx = 0;
+            return;
+        }
+        let idx = self.find_match_idx % matches.len();
+        self.find_match_idx = idx;
+        if self.mode != MdViewMode::Preview {
+            let r = matches[idx].clone();
+            self.selected_range = r;
+            self.selection_reversed = false;
+        }
+    }
+
+    fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = find_case_insensitive_ranges(&self.content, &self.find_query).len();
+        if count == 0 {
+            self.find_match_idx = 0;
+            return;
+        }
+        self.find_match_idx = if forward {
+            (self.find_match_idx + 1) % count
+        } else {
+            (self.find_match_idx + count - 1) % count
+        };
+        self.jump_to_find_match();
+        cx.notify();
+    }
+
+    fn on_find_key_down(
+        &mut self,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        let primary = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control
+        };
+
+        if key.eq_ignore_ascii_case("escape") {
+            self.close_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return") {
+            self.step_find(!ks.modifiers.shift, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("backspace") {
+            self.find_query.pop();
+            self.find_match_idx = 0;
+            self.jump_to_find_match();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                self.find_query.push_str(&text.replace(['\r', '\n'], " "));
+                self.find_match_idx = 0;
+                self.jump_to_find_match();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if !ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt
+            && let Some(ch) = ks.key_char.as_deref()
+            && !ch.is_empty()
+        {
+            self.find_query.push_str(ch);
+            self.find_match_idx = 0;
+            self.jump_to_find_match();
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn render_find_bar(&self, match_count: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let status_label = if self.find_query.is_empty() {
+            String::new()
+        } else if match_count == 0 {
+            "No matches".to_string()
+        } else {
+            format!(
+                "{} / {}",
+                (self.find_match_idx % match_count) + 1,
+                match_count
+            )
+        };
+        div()
+            .id("md-find-bar")
+            .track_focus(&self.find_focus)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(self.theme.bg_elevated)
+            .border_b_1()
+            .border_color(self.theme.border_focus)
+            .on_key_down(cx.listener(Self::on_find_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.find_focus.focus(window, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(self.theme.accent_text)
+                    .child("Find:"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(self.theme.bg_input)
+                    .border_1()
+                    .border_color(self.theme.border_subtle)
+                    .font_family(mono_font_family())
+                    .text_size(px(12.0))
+                    .text_color(self.theme.text_primary)
+                    .child(if self.find_query.is_empty() {
+                        "Type to search…".to_string()
+                    } else {
+                        format!("{}│", self.find_query)
+                    }),
+            )
+            .when(!status_label.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(self.theme.text_secondary)
+                        .child(status_label),
+                )
+            })
+            .child(
+                div()
+                    .id("md-find-prev")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(gpui::rgba(0xFFFFFF10))
+                    .text_size(px(11.0))
+                    .text_color(self.theme.text_secondary)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(self.theme.bg_tab_active).text_color(self.theme.text_primary))
+                    .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx)))
+                    .child("↑"),
+            )
+            .child(
+                div()
+                    .id("md-find-next")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(gpui::rgba(0xFFFFFF10))
+                    .text_size(px(11.0))
+                    .text_color(self.theme.text_secondary)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(self.theme.bg_tab_active).text_color(self.theme.text_primary))
+                    .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx)))
+                    .child("↓"),
+            )
+            .child(
+                div()
+                    .id("md-find-close")
+                    .px(px(5.0))
+                    .text_size(px(13.0))
+                    .text_color(self.theme.text_muted)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.text_color(self.theme.text_primary))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))
+                    .child("×"),
+            )
+            .into_any_element()
+    }
+
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("markdown.md")
+            .to_string()
+    }
+
+    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                self.read_error = None;
+                self.save_error = None;
+                self.saved_content = text.clone();
+                self.content = text;
+                self.selected_range = 0..0;
+                self.selection_reversed = false;
+                self.marked_range = None;
+                self.content_epoch += 1;
+                self.mode = if self.content.trim().is_empty() {
+                    MdViewMode::Edit
+                } else {
+                    MdViewMode::Preview
+                };
+            }
+            Err(err) => {
+                self.read_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.content != self.saved_content
+        self.read_error.is_none() && self.content != self.saved_content
     }
 
     pub fn set_mode(&mut self, mode: MdViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_error.is_some() && mode != MdViewMode::Preview {
+            return;
+        }
         self.mode = mode;
         if mode != MdViewMode::Preview {
             self.focus_handle.focus(window, cx);
@@ -121,6 +466,9 @@ impl MarkdownPane {
     }
 
     pub fn save_to_disk(&mut self, cx: &mut Context<Self>) {
+        if self.read_error.is_some() {
+            return;
+        }
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -150,11 +498,7 @@ impl MarkdownPane {
     }
 
     fn cursor_offset(&self) -> usize {
-        if self.selection_reversed {
-            self.selected_range.start
-        } else {
-            self.selected_range.end
-        }
+        buf_cursor_offset(&self.selected_range, self.selection_reversed)
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -167,15 +511,10 @@ impl MarkdownPane {
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         let clamped = offset.min(self.content.len());
-        if self.selection_reversed {
-            self.selected_range.start = clamped;
-        } else {
-            self.selected_range.end = clamped;
-        }
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
+        let (range, reversed) =
+            select_to_offset(&self.selected_range, self.selection_reversed, clamped);
+        self.selected_range = range;
+        self.selection_reversed = reversed;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -253,7 +592,8 @@ impl MarkdownPane {
         }
         if primary && !alt && key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                self.replace_text_in_range(None, &text, window, cx);
+                let normalized = normalize_line_endings(&text);
+                self.replace_text_in_range(None, &normalized, window, cx);
             }
             cx.stop_propagation();
             return;
@@ -531,33 +871,16 @@ impl MarkdownPane {
         self.is_selecting = false;
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8 = 0;
-        let mut utf16 = 0;
-        for ch in self.content.chars() {
-            if utf16 >= offset {
-                break;
-            }
-            utf16 += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        utf8
-    }
-
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let clamped = offset.min(self.content.len());
-        self.content[..clamped]
-            .chars()
-            .map(char::len_utf16)
-            .sum()
+        utf8_offset_to_utf16(&self.content, offset)
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        utf8_range_from_utf16(&self.content, range_utf16)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+        utf8_range_to_utf16(&self.content, range)
     }
 
     fn point_for_offset(&self, offset: usize) -> Option<(usize, Pixels)> {
@@ -573,6 +896,7 @@ impl MarkdownPane {
             .map(|l| (self.last_lines.len() - 1, l.shaped.width))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_inlines_element(
         &self,
         id: ElementId,
@@ -581,24 +905,41 @@ impl MarkdownPane {
         mono_font: &Font,
         base_color: Hsla,
         bold_base: bool,
+        cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let (text, runs, links) =
             inlines_to_styled_text(inlines, base_font, mono_font, base_color, bold_base, &self.theme);
         if text.is_empty() {
             return div().into_any_element();
         }
-        let styled = StyledText::new(SharedString::from(text)).with_runs(runs);
+        let final_runs = if self.find_open && !self.find_query.is_empty() {
+            let match_ranges = find_case_insensitive_ranges(&text, &self.find_query);
+            if match_ranges.is_empty() {
+                runs
+            } else {
+                let overlays: Vec<(Range<usize>, Hsla)> = match_ranges
+                    .into_iter()
+                    .map(|r| (r, gpui::rgba(0xF59E0B55).into()))
+                    .collect();
+                overlay_run_backgrounds(&runs, &overlays)
+            }
+        } else {
+            runs
+        };
+        let styled = StyledText::new(SharedString::from(text)).with_runs(final_runs);
         if links.is_empty() {
             return styled.into_any_element();
         }
         let ranges: Vec<Range<usize>> = links.iter().map(|l| l.byte_start..l.byte_end).collect();
         let urls: Vec<String> = links.into_iter().map(|l| l.url).collect();
+        let pane_weak = cx.entity().downgrade();
         InteractiveText::new(id, styled)
             .on_click(ranges, move |idx, _, cx| {
-                if let Some(url) = urls.get(idx)
-                    && (url.starts_with("https://") || url.starts_with("http://"))
-                {
-                    cx.open_url(url);
+                if let Some(url) = urls.get(idx) {
+                    let url = url.clone();
+                    let _ = pane_weak.update(cx, |pane, cx| {
+                        pane.handle_link_click(&url, cx);
+                    });
                 }
             })
             .into_any_element()
@@ -613,6 +954,7 @@ impl MarkdownPane {
         code_counter: &mut usize,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
+        let scale = (self.font_size / 13.5).clamp(0.75, 1.8);
         let mut out = Vec::new();
         for (idx, block) in blocks.iter().enumerate() {
             let block_id = prefix_id * 1000 + idx as u64;
@@ -628,7 +970,7 @@ impl MarkdownPane {
                         3 => 15.0,
                         4 => 13.5,
                         _ => 12.5,
-                    };
+                    } * scale;
                     let mut h_font = base_font.clone();
                     h_font.weight = FontWeight::BOLD;
                     let el = div()
@@ -650,18 +992,20 @@ impl MarkdownPane {
                             mono_font,
                             self.theme.text_primary.into(),
                             true,
+                            cx,
                         ));
                     out.push(el.into_any_element());
                 }
                 MdBlock::Paragraph { centered, inlines } => {
+                    let size_px = 13.5 * scale;
                     out.push(
                         div()
                             .flex()
                             .flex_col()
                             .w_full()
                             .when(*centered, |d| d.items_center())
-                            .text_size(px(13.5))
-                            .line_height(px(21.0))
+                            .text_size(px(size_px))
+                            .line_height(px((size_px * 1.55).ceil()))
                             .child(self.render_inlines_element(
                                 ("md-p", block_id).into(),
                                 inlines,
@@ -669,6 +1013,7 @@ impl MarkdownPane {
                                 mono_font,
                                 self.theme.text_primary.into(),
                                 false,
+                                cx,
                             ))
                             .into_any_element(),
                     );
@@ -693,14 +1038,21 @@ impl MarkdownPane {
                         };
                         candidate.is_file().then_some(candidate)
                     };
-                    let size_px = width.unwrap_or(220.0).clamp(24.0, 640.0);
                     let content: gpui::AnyElement = if let Some(img_path) = resolved {
-                        img(img_path)
-                            .w(px(size_px))
-                            .h(px(size_px))
-                            .object_fit(ObjectFit::Contain)
-                            .rounded(px(12.0))
-                            .into_any_element()
+                        if let Some(w) = width {
+                            img(img_path)
+                                .w(px(w.clamp(24.0, 640.0)))
+                                .object_fit(ObjectFit::Contain)
+                                .rounded(px(8.0))
+                                .into_any_element()
+                        } else {
+                            img(img_path)
+                                .max_w(px(640.0))
+                                .max_h(px(480.0))
+                                .object_fit(ObjectFit::Contain)
+                                .rounded(px(8.0))
+                                .into_any_element()
+                        }
                     } else {
                         let label = if alt.is_empty() {
                             src.clone()
@@ -712,7 +1064,7 @@ impl MarkdownPane {
                             .py(px(6.0))
                             .rounded(px(6.0))
                             .bg(gpui::rgba(0xFFFFFF0D))
-                            .text_size(px(12.0))
+                            .text_size(px(12.0 * scale))
                             .text_color(self.theme.text_muted)
                             .child(label)
                             .into_any_element()
@@ -734,6 +1086,7 @@ impl MarkdownPane {
                     let is_copied = self.copied_code_idx == Some(code_idx);
                     let code_copy = code.clone();
                     let code_run = code.clone();
+                    let code_insert = code.clone();
                     let is_shell = lang.as_deref().is_some_and(|l| {
                         matches!(
                             l.to_ascii_lowercase().as_str(),
@@ -748,7 +1101,7 @@ impl MarkdownPane {
                             .flex_col()
                             .w_full()
                             .rounded(px(7.0))
-                            .bg(gpui::rgb(0x13161E))
+                            .bg(self.theme.bg_surface)
                             .border_1()
                             .border_color(self.theme.border_subtle)
                             .overflow_hidden()
@@ -760,7 +1113,7 @@ impl MarkdownPane {
                                     .justify_between()
                                     .px(px(10.0))
                                     .py(px(5.0))
-                                    .bg(gpui::rgba(0xFFFFFF06))
+                                    .bg(self.theme.subtle_fill())
                                     .border_b_1()
                                     .border_color(self.theme.border_subtle)
                                     .child(
@@ -778,6 +1131,28 @@ impl MarkdownPane {
                                             .gap(px(4.0))
                                             .when(is_shell && !code.trim().is_empty(), |el| {
                                                 el.child(
+                                                    div()
+                                                        .id(("md-code-insert", code_idx as u64))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(gpui::rgba(0xFFFFFF10))
+                                                        .text_size(px(10.5))
+                                                        .text_color(self.theme.text_secondary)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(|s| {
+                                                            s.bg(self.theme.bg_tab_active)
+                                                                .text_color(self.theme.text_primary)
+                                                        })
+                                                        .tooltip(hint_tooltip("Insert into Prompt", None))
+                                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(MarkdownPaneEvent::InsertCommand(
+                                                                code_insert.clone(),
+                                                            ));
+                                                        }))
+                                                        .child("Insert"),
+                                                )
+                                                .child(
                                                     div()
                                                         .id(("md-code-run", code_idx as u64))
                                                         .flex()
@@ -868,8 +1243,8 @@ impl MarkdownPane {
                                     .w_full()
                                     .p(px(10.0))
                                     .font_family(mono_font_family())
-                                    .text_size(px(12.5))
-                                    .line_height(px(18.5))
+                                    .text_size(px(12.5 * scale))
+                                    .line_height(px((18.5 * scale).ceil()))
                                     .text_color(self.theme.text_primary)
                                     .child(code.clone()),
                             )
@@ -902,7 +1277,68 @@ impl MarkdownPane {
                             .into_any_element(),
                     );
                 }
+                MdBlock::Callout { kind, blocks: inner } => {
+                    let (border_c, bg_c, title_c) = match kind {
+                        MdCalloutKind::Note => (
+                            gpui::rgb(0x3B82F6),
+                            gpui::rgba(0x3B82F618),
+                            gpui::rgb(0x93C5FD),
+                        ),
+                        MdCalloutKind::Tip => (
+                            gpui::rgb(0x22C55E),
+                            gpui::rgba(0x22C55E18),
+                            gpui::rgb(0x86EFAC),
+                        ),
+                        MdCalloutKind::Important => (
+                            gpui::rgb(0xA855F7),
+                            gpui::rgba(0xA855F718),
+                            gpui::rgb(0xD8B4FE),
+                        ),
+                        MdCalloutKind::Warning => (
+                            gpui::rgb(0xF59E0B),
+                            gpui::rgba(0xF59E0B18),
+                            gpui::rgb(0xFCD34D),
+                        ),
+                        MdCalloutKind::Caution => (
+                            gpui::rgb(0xEF4444),
+                            gpui::rgba(0xEF444418),
+                            gpui::rgb(0xFCA5A5),
+                        ),
+                    };
+                    let children = self.render_md_blocks(
+                        inner,
+                        block_id,
+                        base_font,
+                        mono_font,
+                        code_counter,
+                        cx,
+                    );
+                    out.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .w_full()
+                            .pl(px(12.0))
+                            .pr(px(10.0))
+                            .py(px(8.0))
+                            .rounded_r(px(6.0))
+                            .bg(bg_c)
+                            .border_l_2()
+                            .border_color(border_c)
+                            .child(
+                                div()
+                                    .text_size(px(10.5 * scale))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(title_c)
+                                    .child(kind.label()),
+                            )
+                            .children(children)
+                            .into_any_element(),
+                    );
+                }
                 MdBlock::List { ordered, items } => {
+                    let size_px = 13.5 * scale;
                     let mut list_col = div().flex().flex_col().gap(px(4.0)).w_full();
                     for (item_idx, item) in items.iter().enumerate() {
                         let indent_px = (item.indent as f32) * 16.0;
@@ -924,8 +1360,8 @@ impl MarkdownPane {
                                 .items_start()
                                 .gap(px(8.0))
                                 .pl(px(indent_px + 4.0))
-                                .text_size(px(13.5))
-                                .line_height(px(20.0))
+                                .text_size(px(size_px))
+                                .line_height(px((size_px * 1.48).ceil()))
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -941,6 +1377,7 @@ impl MarkdownPane {
                                         mono_font,
                                         self.theme.text_primary.into(),
                                         false,
+                                        cx,
                                     )),
                                 ),
                         );
@@ -965,7 +1402,7 @@ impl MarkdownPane {
                                 .min_w_0()
                                 .px(px(10.0))
                                 .py(px(6.0))
-                                .text_size(px(12.5))
+                                .text_size(px(12.5 * scale))
                                 .when(c_idx > 0, |d| {
                                     d.border_l_1().border_color(self.theme.border_subtle)
                                 })
@@ -976,6 +1413,7 @@ impl MarkdownPane {
                                     mono_font,
                                     self.theme.text_primary.into(),
                                     true,
+                                    cx,
                                 )),
                         );
                     }
@@ -1006,7 +1444,7 @@ impl MarkdownPane {
                                     .min_w_0()
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.5 * scale))
                                     .when(c_idx > 0, |d| {
                                         d.border_l_1().border_color(self.theme.border_subtle)
                                     })
@@ -1021,6 +1459,7 @@ impl MarkdownPane {
                                         mono_font,
                                         self.theme.text_secondary.into(),
                                         false,
+                                        cx,
                                     )),
                             );
                         }
@@ -1218,14 +1657,12 @@ impl EntityInputHandler for MarkdownPane {
         );
         self.content_epoch += 1;
         self.marked_range = (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|r| (range.start + r.start)..(range.start + r.end))
-            .unwrap_or_else(|| {
-                let end = range.start + new_text.len();
-                end..end
-            });
+        self.selected_range = compute_marked_selection_utf8(
+            &self.content,
+            range.start,
+            new_text,
+            new_selected_range_utf16,
+        );
         self.selection_reversed = false;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -1282,12 +1719,22 @@ impl EntityInputHandler for MarkdownPane {
     }
 }
 
+const MAX_MD_LINE_CACHE: usize = 8_000;
+
+fn md_line_cache_key(color_kind: u8, raw_line: &str, font_size: f32) -> (u64, u32) {
+    let mut hasher = DefaultHasher::new();
+    color_kind.hash(&mut hasher);
+    raw_line.hash(&mut hasher);
+    (hasher.finish(), font_size.to_bits())
+}
+
 struct MdEditorElement {
     pane: Entity<MarkdownPane>,
 }
 
 struct MdEditorPrepaint {
     lines: Vec<ShapedEditorLine>,
+    newly_shaped: Vec<((u64, u32), ShapedLine)>,
     selection_quads: Vec<PaintQuad>,
     cursor_quad: Option<PaintQuad>,
     line_height: Pixels,
@@ -1340,26 +1787,36 @@ impl Element for MdEditorElement {
         let cursor_color: Hsla = pane.theme.cursor.into();
 
         let mut shaped_lines = Vec::new();
+        let mut newly_shaped = Vec::new();
         let mut offset = 0usize;
         for raw_line in pane.content.split('\n') {
+            let trimmed = raw_line.trim_start();
+            let (color_kind, color): (u8, Hsla) = if trimmed.starts_with('#') {
+                (1, gpui::rgb(0x93C5FD).into())
+            } else if trimmed.starts_with('>') {
+                (2, pane.theme.text_secondary.into())
+            } else if trimmed.starts_with("```") {
+                (3, pane.theme.syn_string.into())
+            } else {
+                (0, pane.theme.text_primary.into())
+            };
+            let key = md_line_cache_key(color_kind, raw_line, pane.font_size);
             let text = SharedString::from(raw_line.to_string());
-            let runs = vec![TextRun {
-                len: raw_line.len(),
-                font: base_font.clone(),
-                color: if raw_line.trim_start().starts_with('#') {
-                    gpui::rgb(0x93C5FD).into()
-                } else if raw_line.trim_start().starts_with('>') {
-                    pane.theme.text_secondary.into()
-                } else if raw_line.trim_start().starts_with("```") {
-                    pane.theme.syn_string.into()
-                } else {
-                    pane.theme.text_primary.into()
-                },
-                ..Default::default()
-            }];
-            let shaped = window
-                .text_system()
-                .shape_line(text.clone(), font_size, &runs, None);
+            let shaped = if let Some(cached) = pane.line_shape_cache.get(&key) {
+                cached.clone()
+            } else {
+                let runs = vec![TextRun {
+                    len: raw_line.len(),
+                    font: base_font.clone(),
+                    color,
+                    ..Default::default()
+                }];
+                let line = window
+                    .text_system()
+                    .shape_line(text.clone(), font_size, &runs, None);
+                newly_shaped.push((key, line.clone()));
+                line
+            };
             shaped_lines.push(ShapedEditorLine {
                 byte_start: offset,
                 text,
@@ -1370,6 +1827,43 @@ impl Element for MdEditorElement {
 
         let mut selection_quads = Vec::new();
         let mut cursor_quad = None;
+
+        if pane.find_open && !pane.find_query.is_empty() {
+            let match_bg: Hsla = gpui::rgba(0xF59E0B44).into();
+            let active_match_bg: Hsla = gpui::rgba(0xF59E0B99).into();
+            let doc_matches = find_case_insensitive_ranges(&pane.content, &pane.find_query);
+            let active_idx = if doc_matches.is_empty() {
+                None
+            } else {
+                Some(pane.find_match_idx % doc_matches.len())
+            };
+            for (m_idx, m_range) in doc_matches.into_iter().enumerate() {
+                let color = if active_idx == Some(m_idx) {
+                    active_match_bg
+                } else {
+                    match_bg
+                };
+                for (row, line) in shaped_lines.iter().enumerate() {
+                    let line_start = line.byte_start;
+                    let line_end = line_start + line.text.len();
+                    if m_range.end > line_start && m_range.start < line_end {
+                        let s = m_range.start.saturating_sub(line_start).min(line.text.len());
+                        let e = (m_range.end - line_start).min(line.text.len());
+                        let x1 = line.shaped.x_for_index(s);
+                        let x2 = line.shaped.x_for_index(e);
+                        if x2 > x1 {
+                            selection_quads.push(fill(
+                                Bounds::new(
+                                    point(bounds.left() + x1, bounds.top() + line_height * row as f32),
+                                    size(x2 - x1, line_height),
+                                ),
+                                color,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
 
         if selected.is_empty() {
             for (row, line) in shaped_lines.iter().enumerate() {
@@ -1416,6 +1910,7 @@ impl Element for MdEditorElement {
 
         MdEditorPrepaint {
             lines: shaped_lines,
+            newly_shaped,
             selection_quads,
             cursor_quad,
             line_height,
@@ -1443,8 +1938,15 @@ impl Element for MdEditorElement {
             window.paint_quad(quad);
         }
 
+        let mask = window.content_mask().bounds;
+        let vis_top = mask.top() - prepaint.line_height;
+        let vis_bottom = mask.bottom() + prepaint.line_height;
         for (row, line) in prepaint.lines.iter().enumerate() {
-            let origin = point(bounds.left(), bounds.top() + prepaint.line_height * row as f32);
+            let y = bounds.top() + prepaint.line_height * row as f32;
+            if y + prepaint.line_height < vis_top || y > vis_bottom {
+                continue;
+            }
+            let origin = point(bounds.left(), y);
             let _ = line
                 .shaped
                 .paint(origin, prepaint.line_height, gpui::TextAlign::Left, None, window, cx);
@@ -1457,8 +1959,17 @@ impl Element for MdEditorElement {
         }
 
         let lines = std::mem::take(&mut prepaint.lines);
+        let newly_shaped = std::mem::take(&mut prepaint.newly_shaped);
         let line_height = prepaint.line_height;
         self.pane.update(cx, |pane, _| {
+            if !newly_shaped.is_empty() {
+                if pane.line_shape_cache.len() + newly_shaped.len() > MAX_MD_LINE_CACHE {
+                    pane.line_shape_cache.clear();
+                }
+                for (k, v) in newly_shaped {
+                    pane.line_shape_cache.insert(k, v);
+                }
+            }
             pane.last_bounds = Some(bounds);
             pane.last_lines = lines;
             pane.last_line_height = line_height;
@@ -1593,6 +2104,23 @@ impl Render for MarkdownPane {
                     )
                     .child(
                         div()
+                            .id("md-side-toggle")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(gpui::rgba(0xFFFFFF10))
+                            .text_size(px(11.0))
+                            .text_color(self.theme.text_secondary)
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(self.theme.bg_tab_hover).text_color(self.theme.text_primary))
+                            .tooltip(hint_tooltip("Toggle Side-by-Side / Full View", None))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(MarkdownPaneEvent::ToggleSideBySide);
+                            }))
+                            .child(if self.side_by_side { "Full" } else { "Side" }),
+                    )
+                    .child(
+                        div()
                             .id("md-save-btn")
                             .px(px(9.0))
                             .py(px(4.0))
@@ -1657,25 +2185,78 @@ impl Render for MarkdownPane {
                     ),
             );
 
-        let body: gpui::AnyElement = match self.mode {
-            MdViewMode::Preview => self.render_preview(cx).into_any_element(),
-            MdViewMode::Edit => self.render_editor(cx).into_any_element(),
-            MdViewMode::Split => div()
+        let body: gpui::AnyElement = if let Some(err) = self.read_error.clone() {
+            div()
                 .flex()
-                .flex_row()
+                .flex_col()
+                .items_center()
+                .justify_center()
                 .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.render_editor(cx))
+                .gap(px(10.0))
+                .p(px(24.0))
                 .child(
                     div()
-                        .w(px(1.0))
-                        .h_full()
-                        .bg(self.theme.border_subtle),
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(self.theme.danger)
+                        .child("Unable to read file"),
                 )
-                .child(self.render_preview(cx))
-                .into_any_element(),
+                .child(
+                    div()
+                        .max_w(px(520.0))
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(self.theme.bg_block)
+                        .border_1()
+                        .border_color(self.theme.border_subtle)
+                        .font_family(mono_font_family())
+                        .text_size(px(12.0))
+                        .text_color(self.theme.text_secondary)
+                        .child(err),
+                )
+                .child(
+                    div()
+                        .id("md-retry-read")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(self.theme.accent)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(gpui::rgb(0xFFFFFF))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload_from_disk(cx);
+                        }))
+                        .child("Retry"),
+                )
+                .into_any_element()
+        } else {
+            match self.mode {
+                MdViewMode::Preview => self.render_preview(cx).into_any_element(),
+                MdViewMode::Edit => self.render_editor(cx).into_any_element(),
+                MdViewMode::Split => div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_editor(cx))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h_full()
+                            .bg(self.theme.border_subtle),
+                    )
+                    .child(self.render_preview(cx))
+                    .into_any_element(),
+            }
         };
+
+        let find_bar = self.find_open.then(|| {
+            let count = find_case_insensitive_ranges(&self.content, &self.find_query).len();
+            self.render_find_bar(count, cx)
+        });
 
         div()
             .flex()
@@ -1684,19 +2265,34 @@ impl Render for MarkdownPane {
             .bg(self.theme.bg_pane)
             .key_context("MarkdownEditor")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                if this.mode == MdViewMode::Preview
-                    && ev.keystroke.key.eq_ignore_ascii_case("escape")
-                {
-                    cx.emit(MarkdownPaneEvent::CloseRequested);
-                    cx.stop_propagation();
-                    return;
+            .on_drop::<gpui::ExternalPaths>(cx.listener(|_this, paths: &gpui::ExternalPaths, _, cx| {
+                if let Some(p) = paths.paths().iter().find(|p| {
+                    p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                    })
+                }) {
+                    cx.emit(MarkdownPaneEvent::OpenFile(p.clone()));
                 }
-                if this.mode != MdViewMode::Preview {
+            }))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                    if this.find_open {
+                        this.close_find(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.mode == MdViewMode::Preview {
+                        cx.emit(MarkdownPaneEvent::CloseRequested);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if this.mode != MdViewMode::Preview && this.read_error.is_none() {
                     this.on_editor_key_down(ev, window, cx);
                 }
             }))
             .child(header)
+            .children(find_bar)
             .when_some(self.save_error.clone(), |el, err| {
                 el.child(
                     div()
@@ -1709,5 +2305,28 @@ impl Render for MarkdownPane {
                 )
             })
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_marked_selection_safely_after_multibyte_utf8() {
+        let content = "🚀 日本語 café 你好 world";
+        let range_start = "🚀 日本語 café ".len();
+        let new_text = "你好";
+        // UTF-16 length of "你好" is 2; place cursor after first char (1).
+        let sel = compute_marked_selection_utf8(content, range_start, new_text, Some(1..2));
+        assert!(content.is_char_boundary(sel.start));
+        assert!(content.is_char_boundary(sel.end));
+        assert_eq!(&content[sel], "好");
+
+        // Also clamp out-of-bounds UTF-16 selection without panicking.
+        let clamped = compute_marked_selection_utf8(content, range_start, new_text, Some(0..999));
+        assert!(content.is_char_boundary(clamped.start));
+        assert!(content.is_char_boundary(clamped.end));
+        assert_eq!(&content[clamped], "你好");
     }
 }

@@ -21,9 +21,15 @@ pub enum OscEvent {
     Cwd(String),
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OscChunk {
     Bytes(Vec<u8>),
+    Event(OscEvent),
+}
+
+pub enum OscSlice<'a> {
+    Bytes(&'a [u8]),
     Event(OscEvent),
 }
 
@@ -68,100 +74,132 @@ impl OscScanner {
             .collect()
     }
 
-    /// Splits a raw PTY byte stream into ordered byte slices and recognized OSC events.
-    /// Recognized integration sequences (133/633/7) are still emitted in raw bytes so
-    /// the main terminal parser sees them normally, while block capture can cleanly
-    /// start/stop strictly at event boundaries without prompt leakage.
-    pub fn feed_chunks(&mut self, bytes: &[u8]) -> Vec<OscChunk> {
-        let mut out = Vec::new();
+    /// Splits a raw PTY byte stream into ordered zero-copy byte slices and recognized OSC events.
+    /// Uses SIMD byte searches (`memchr`) to skip plain output without heap allocations.
+    pub fn scan_chunks(&mut self, bytes: &[u8], mut on_item: impl FnMut(OscSlice<'_>)) {
+        let mut i = 0usize;
         let mut seg_start = 0usize;
 
-        for (idx, &b) in bytes.iter().enumerate() {
+        while i < bytes.len() {
             match self.state {
                 ScanState::Ground => {
-                    if b == 0x1b {
+                    if let Some(rel) = memchr::memchr(0x1b, &bytes[i..]) {
                         self.state = ScanState::Escape;
+                        i += rel + 1;
+                    } else {
+                        break;
                     }
                 }
                 ScanState::Escape => {
-                    if b == b']' {
-                        self.buf.clear();
-                        self.overflowed = false;
-                        self.state = ScanState::OscBody;
-                    } else if b == 0x1b {
-                        self.state = ScanState::Escape;
-                    } else {
-                        self.state = ScanState::Ground;
+                    match bytes[i] {
+                        b']' => {
+                            self.buf.clear();
+                            self.overflowed = false;
+                            self.state = ScanState::OscBody;
+                        }
+                        0x1b => {
+                            self.state = ScanState::Escape;
+                        }
+                        _ => {
+                            self.state = ScanState::Ground;
+                        }
                     }
+                    i += 1;
                 }
-                ScanState::OscBody => match b {
-                    0x07 => {
+                ScanState::OscBody => match memchr::memchr2(0x07, 0x1b, &bytes[i..]) {
+                    None => {
                         if !self.overflowed {
-                            if let Some(ev) = parse_osc(&self.buf) {
-                                // Emit bytes up to and including the terminator before firing the event
-                                // for CommandFinished? No: emit bytes strictly *before* the OSC start?
-                                // Wait: emitting up to idx+1 includes the harmless OSC escape in the
-                                // active block term which ignores unknown OSC 133/633/7 sequences anyway,
-                                // while ensuring no text *after* the terminator enters the finished block.
-                                // Even better: for CommandExecuted/PromptStart/CommandFinished, split at idx + 1
-                                // only for non-text terminators; OSC sequences themselves render zero cells!
-                                if seg_start <= idx {
-                                    out.push(OscChunk::Bytes(bytes[seg_start..=idx].to_vec()));
-                                }
-                                seg_start = idx + 1;
-                                out.push(OscChunk::Event(ev));
+                            let tail = &bytes[i..];
+                            let avail = MAX_OSC_LEN - self.buf.len();
+                            if tail.len() <= avail {
+                                self.buf.extend_from_slice(tail);
+                            } else {
+                                self.overflowed = true;
                             }
                         }
-                        self.buf.clear();
-                        self.overflowed = false;
-                        self.state = ScanState::Ground;
+                        break;
                     }
-                    0x1b => {
-                        self.state = ScanState::OscEscape;
-                    }
-                    _ => {
-                        if self.buf.len() < MAX_OSC_LEN {
-                            self.buf.push(b);
+                    Some(rel) => {
+                        let term_idx = i + rel;
+                        if !self.overflowed && rel > 0 {
+                            let slice = &bytes[i..term_idx];
+                            let avail = MAX_OSC_LEN - self.buf.len();
+                            if slice.len() <= avail {
+                                self.buf.extend_from_slice(slice);
+                            } else {
+                                self.overflowed = true;
+                            }
+                        }
+                        if bytes[term_idx] == 0x07 {
+                            if !self.overflowed
+                                && let Some(ev) = parse_osc(&self.buf)
+                            {
+                                if seg_start <= term_idx {
+                                    on_item(OscSlice::Bytes(&bytes[seg_start..=term_idx]));
+                                }
+                                seg_start = term_idx + 1;
+                                on_item(OscSlice::Event(ev));
+                            }
+                            self.buf.clear();
+                            self.overflowed = false;
+                            self.state = ScanState::Ground;
                         } else {
-                            self.overflowed = true;
+                            self.state = ScanState::OscEscape;
                         }
+                        i = term_idx + 1;
                     }
                 },
-                ScanState::OscEscape => match b {
-                    b'\\' => {
-                        if !self.overflowed {
-                            if let Some(ev) = parse_osc(&self.buf) {
-                                if seg_start <= idx {
-                                    out.push(OscChunk::Bytes(bytes[seg_start..=idx].to_vec()));
+                ScanState::OscEscape => {
+                    match bytes[i] {
+                        b'\\' => {
+                            if !self.overflowed
+                                && let Some(ev) = parse_osc(&self.buf)
+                            {
+                                if seg_start <= i {
+                                    on_item(OscSlice::Bytes(&bytes[seg_start..=i]));
                                 }
-                                seg_start = idx + 1;
-                                out.push(OscChunk::Event(ev));
+                                seg_start = i + 1;
+                                on_item(OscSlice::Event(ev));
                             }
+                            self.buf.clear();
+                            self.overflowed = false;
+                            self.state = ScanState::Ground;
                         }
-                        self.buf.clear();
-                        self.overflowed = false;
-                        self.state = ScanState::Ground;
+                        b']' => {
+                            self.buf.clear();
+                            self.overflowed = false;
+                            self.state = ScanState::OscBody;
+                        }
+                        0x1b => {
+                            self.state = ScanState::OscEscape;
+                        }
+                        _ => {
+                            self.buf.clear();
+                            self.overflowed = false;
+                            self.state = ScanState::Ground;
+                        }
                     }
-                    b']' => {
-                        self.buf.clear();
-                        self.overflowed = false;
-                        self.state = ScanState::OscBody;
-                    }
-                    0x1b => {
-                        self.state = ScanState::OscEscape;
-                    }
-                    _ => {
-                        self.buf.clear();
-                        self.overflowed = false;
-                        self.state = ScanState::Ground;
-                    }
-                },
+                    i += 1;
+                }
             }
         }
 
         if seg_start < bytes.len() {
-            out.push(OscChunk::Bytes(bytes[seg_start..].to_vec()));
+            on_item(OscSlice::Bytes(&bytes[seg_start..]));
         }
+    }
+
+    /// Splits a raw PTY byte stream into ordered byte slices and recognized OSC events.
+    /// Recognized integration sequences (133/633/7) are still emitted in raw bytes so
+    /// the main terminal parser sees them normally, while block capture can cleanly
+    /// start/stop strictly at event boundaries without prompt leakage.
+    #[cfg(test)]
+    pub fn feed_chunks(&mut self, bytes: &[u8]) -> Vec<OscChunk> {
+        let mut out = Vec::new();
+        self.scan_chunks(bytes, |item| match item {
+            OscSlice::Bytes(slice) => out.push(OscChunk::Bytes(slice.to_vec())),
+            OscSlice::Event(ev) => out.push(OscChunk::Event(ev)),
+        });
         out
     }
 }
@@ -277,12 +315,13 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -397,5 +436,29 @@ mod tests {
         payload.extend_from_slice(b"\x1b]133;A\x07");
         let evs = scanner.feed(&payload);
         assert_eq!(evs, vec![OscEvent::PromptStart]);
+    }
+
+    #[test]
+    fn scan_chunks_matches_across_arbitrary_chunk_sizes() {
+        let stream = b"plain text\x1b]133;A\x07prompt\x1b]633;E;echo hi\\nbye\x1b\\\x1b]133;C\x07out\x1b]7;file://h/tmp\x07\x1b\x1b]133;D;7\x1b\\end\x1b]999;ignored\x07";
+        let collect = |chunk_size: usize| -> (Vec<u8>, Vec<OscEvent>) {
+            let mut scanner = OscScanner::new();
+            let mut all_bytes = Vec::new();
+            let mut events = Vec::new();
+            for c in stream.chunks(chunk_size) {
+                scanner.scan_chunks(c, |item| match item {
+                    OscSlice::Bytes(b) => all_bytes.extend_from_slice(b),
+                    OscSlice::Event(ev) => events.push(ev),
+                });
+            }
+            (all_bytes, events)
+        };
+        let expected = collect(stream.len());
+        assert_eq!(expected.0, stream);
+        assert_eq!(expected.1.len(), 5);
+        for size in [1, 2, 3, 7, 13, 64] {
+            let got = collect(size);
+            assert_eq!(got, expected, "mismatch for chunk size {size}");
+        }
     }
 }

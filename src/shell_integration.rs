@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use portable_pty::CommandBuilder;
@@ -35,8 +36,14 @@ pub fn detect_shell_kind(shell: &str) -> ShellKind {
 }
 
 const ZSHENV_SCRIPT: &str = r#"
+export TERMITE_INTEGRATION_ZDOTDIR="$ZDOTDIR"
 if [[ -n "$TERMITE_ORIG_ZDOTDIR" && -f "$TERMITE_ORIG_ZDOTDIR/.zshenv" ]]; then
   source "$TERMITE_ORIG_ZDOTDIR/.zshenv"
+fi
+if [[ -n "$TERMITE_INTEGRATION_ZDOTDIR" && "$ZDOTDIR" != "$TERMITE_INTEGRATION_ZDOTDIR" ]]; then
+  export TERMITE_ORIG_ZDOTDIR="$ZDOTDIR"
+  export TERMITE_ZDOTDIR_WAS_SET="1"
+  export ZDOTDIR="$TERMITE_INTEGRATION_ZDOTDIR"
 fi
 "#;
 
@@ -63,6 +70,8 @@ if [[ -n "$TERMITE_ORIG_ZDOTDIR" && -f "$TERMITE_ORIG_ZDOTDIR/.zshrc" ]]; then
   source "$TERMITE_ORIG_ZDOTDIR/.zshrc"
 fi
 
+unset TERMITE_INTEGRATION_ZDOTDIR TERMITE_ORIG_ZDOTDIR TERMITE_ZDOTDIR_WAS_SET
+
 # Termite shell integration (OSC 133 / 633 / 7)
 autoload -Uz add-zsh-hook 2>/dev/null || true
 
@@ -71,10 +80,10 @@ __termite_in_cmd=0
 __termite_urlencode() {
   emulate -L zsh
   setopt extended_glob
+  local LC_ALL=C
   local input="$1"
   local output=""
   local i ch hex
-  LC_ALL=C
   for (( i = 1; i <= ${#input}; i++ )); do
     ch="${input[i]}"
     if [[ "$ch" == [a-zA-Z0-9._~/-] ]]; then
@@ -139,6 +148,8 @@ if [ -z "${__TERMITE_SHELL_INTEGRATION:-}" ]; then
   __TERMITE_SHELL_INTEGRATION=1
   __termite_in_cmd=0
   __termite_at_prompt=0
+  __termite_last_hist_num="$(HISTTIMEFORMAT="" builtin history 1 2>/dev/null | sed 's/^[[:space:]]*\([0-9]*\).*/\1/')"
+  __termite_orig_debug_trap="$(trap -p DEBUG 2>/dev/null | sed -e "s/^trap -- '\\(.*\\)' DEBUG$/\\1/" -e "s/'\\\\''/'/g")"
 
   __termite_urlencode() {
     local LC_ALL=C
@@ -160,15 +171,24 @@ if [ -z "${__TERMITE_SHELL_INTEGRATION:-}" ]; then
 
   __termite_preexec() {
     if [ "${__termite_at_prompt:-0}" != "1" ]; then
+      if [ -n "${__termite_orig_debug_trap:-}" ]; then
+        eval "$__termite_orig_debug_trap"
+      fi
       return
     fi
     case "${BASH_COMMAND:-}" in
-      __termite_precmd*) return ;;
+      __termite_precmd_start*|__termite_precmd_end*) return ;;
     esac
     __termite_at_prompt=0
+    local hist_line=""
+    local hist_num=""
     local cmd=""
-    cmd="$(HISTTIMEFORMAT="" builtin history 1 2>/dev/null | sed 's/^[[:space:]]*[0-9]*[[:space:]]*//')"
-    if [ -z "$cmd" ]; then
+    hist_line="$(HISTTIMEFORMAT="" builtin history 1 2>/dev/null)"
+    hist_num="$(printf '%s' "$hist_line" | sed 's/^[[:space:]]*\([0-9]*\).*/\1/')"
+    if [ -n "$hist_num" ] && [ "$hist_num" != "${__termite_last_hist_num:-}" ]; then
+      __termite_last_hist_num="$hist_num"
+      cmd="$(printf '%s' "$hist_line" | sed 's/^[[:space:]]*[0-9]*[[:space:]]*//')"
+    else
       cmd="${BASH_COMMAND:-}"
     fi
     cmd="${cmd//\\/\\\\}"
@@ -178,29 +198,39 @@ if [ -z "${__TERMITE_SHELL_INTEGRATION:-}" ]; then
     builtin printf '\033]633;E;%s\007' "$cmd"
     builtin printf '\033]133;C\007'
     __termite_in_cmd=1
+    if [ -n "${__termite_orig_debug_trap:-}" ]; then
+      eval "$__termite_orig_debug_trap"
+    fi
   }
 
-  __termite_precmd() {
+  __termite_precmd_start() {
     local exit_code=$?
+    __termite_at_prompt=0
     if [ "${__termite_in_cmd:-0}" = "1" ]; then
       builtin printf '\033]133;D;%d\007' "$exit_code"
       __termite_in_cmd=0
     fi
+    return "$exit_code"
+  }
+
+  __termite_precmd_end() {
+    local exit_code=$?
     local encoded_pwd
     encoded_pwd="$(__termite_urlencode "$PWD")"
     builtin printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$encoded_pwd"
     builtin printf '\033]133;A\007'
     __termite_at_prompt=1
+    return "$exit_code"
   }
 
   trap '__termite_preexec' DEBUG
 
   if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
-    PROMPT_COMMAND+=(__termite_precmd)
+    PROMPT_COMMAND=(__termite_precmd_start "${PROMPT_COMMAND[@]}" __termite_precmd_end)
   elif [ -n "${PROMPT_COMMAND:-}" ]; then
-    PROMPT_COMMAND="${PROMPT_COMMAND%;}; __termite_precmd"
+    PROMPT_COMMAND="__termite_precmd_start; ${PROMPT_COMMAND%;}; __termite_precmd_end"
   else
-    PROMPT_COMMAND="__termite_precmd"
+    PROMPT_COMMAND="__termite_precmd_start; __termite_precmd_end"
   fi
 fi
 "#;
@@ -212,8 +242,9 @@ end
 set -g __termite_shell_integration 1
 
 function __termite_urlencode --argument-names input
-    if command -sq python3
-        python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/._~-"), end="")' "$input"
+    set -l encoded (string escape --style=url -- "$input" 2>/dev/null)
+    if test $status -eq 0
+        string replace -a '%2F' '/' -- "$encoded" | string replace -a '%2f' '/'
         return
     end
     string replace -a '%' '%25' -- "$input" | string replace -a ' ' '%20'
@@ -231,10 +262,10 @@ function __termite_prompt --on-event fish_prompt
 end
 
 function __termite_preexec --on-event fish_preexec
-    set -l cmd (string join '\n' -- $argv)
-    set cmd (string replace -a '\\' '\\\\' -- "$cmd")
-    set cmd (string replace -a (printf '\r') '\\r' -- "$cmd")
-    set cmd (string replace -a (printf '\007') '' -- "$cmd")
+    set -l lines (string replace -a '\\' '\\\\' -- $argv)
+    set lines (string replace -a \r '\r' -- $lines)
+    set lines (string replace -a \x07 '' -- $lines)
+    set -l cmd (string join -- '\n' $lines)
     printf '\033]633;E;%s\007' "$cmd"
     printf '\033]133;C\007'
 end
@@ -452,44 +483,78 @@ pub fn default_cwd() -> PathBuf {
         })
 }
 
-fn ensure_integration_dir(prefix: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_integration_dir(shell_dir: &str) -> Result<PathBuf> {
+    let root = if let Some(cfg) = crate::platform::config_dir() {
+        cfg.join("shell-integration")
+    } else {
+        std::env::temp_dir().join(format!("termite-shell-integration-{}", std::process::id()))
+    };
+    let dir = root.join(shell_dir);
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
     Ok(dir)
 }
 
+fn write_script_if_changed(path: &Path, content: &str) -> Result<()> {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("script");
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp_path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 fn ensure_zsh_integration_dir() -> Result<PathBuf> {
-    let dir = ensure_integration_dir("termite-zsh")?;
-    fs::write(dir.join(".zshenv"), ZSHENV_SCRIPT)?;
-    fs::write(dir.join(".zprofile"), ZPROFILE_SCRIPT)?;
-    fs::write(dir.join(".zshrc"), ZSHRC_SCRIPT)?;
-    fs::write(dir.join(".zlogin"), ZLOGIN_SCRIPT)?;
+    let dir = ensure_integration_dir("zsh")?;
+    write_script_if_changed(&dir.join(".zshenv"), ZSHENV_SCRIPT)?;
+    write_script_if_changed(&dir.join(".zprofile"), ZPROFILE_SCRIPT)?;
+    write_script_if_changed(&dir.join(".zshrc"), ZSHRC_SCRIPT)?;
+    write_script_if_changed(&dir.join(".zlogin"), ZLOGIN_SCRIPT)?;
     Ok(dir)
 }
 
 fn ensure_bash_integration_file() -> Result<PathBuf> {
-    let dir = ensure_integration_dir("termite-bash")?;
+    let dir = ensure_integration_dir("bash")?;
     let path = dir.join("termite.bashrc");
-    fs::write(&path, BASHRC_SCRIPT)?;
+    write_script_if_changed(&path, BASHRC_SCRIPT)?;
     Ok(path)
 }
 
 fn ensure_fish_integration_file() -> Result<PathBuf> {
-    let dir = ensure_integration_dir("termite-fish")?;
+    let dir = ensure_integration_dir("fish")?;
     let path = dir.join("termite.fish");
-    fs::write(&path, FISH_SCRIPT)?;
+    write_script_if_changed(&path, FISH_SCRIPT)?;
     Ok(path)
 }
 
 fn ensure_powershell_integration_file() -> Result<PathBuf> {
-    let dir = ensure_integration_dir("termite-pwsh")?;
+    let dir = ensure_integration_dir("pwsh")?;
     let path = dir.join("termite.ps1");
-    fs::write(&path, POWERSHELL_SCRIPT)?;
+    write_script_if_changed(&path, POWERSHELL_SCRIPT)?;
     Ok(path)
 }
 

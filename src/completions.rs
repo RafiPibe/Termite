@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -39,6 +40,12 @@ pub struct CompletionItem {
     pub full_command: String,
     pub cursor_back: usize,
     pub kind: CompletionKind,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DirEntriesCache {
+    pub dir: PathBuf,
+    pub entries: Vec<(String, bool)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -216,11 +223,259 @@ pub fn ghost_suffix<'a>(input: &str, item: &'a CompletionItem) -> Option<&'a str
     (!suffix.is_empty()).then_some(suffix)
 }
 
+struct ShellToken {
+    start: usize,
+    unescaped: String,
+}
+
+fn split_shell_tokens(input: &str) -> (Vec<ShellToken>, bool) {
+    let mut tokens = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut ended_with_ws = false;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+            ended_with_ws = true;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        ended_with_ws = false;
+        let start = i;
+        let mut unescaped = String::new();
+        let mut quote: Option<u8> = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(b'\'') => {
+                    if b == b'\'' {
+                        quote = None;
+                        i += 1;
+                    } else {
+                        let ch = input[i..].chars().next().unwrap();
+                        unescaped.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                Some(b'"') => {
+                    if b == b'"' {
+                        quote = None;
+                        i += 1;
+                    } else if b == b'\\' && i + 1 < bytes.len() {
+                        let next = input[i + 1..].chars().next().unwrap();
+                        unescaped.push(next);
+                        i += 1 + next.len_utf8();
+                    } else {
+                        let ch = input[i..].chars().next().unwrap();
+                        unescaped.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                _ => {
+                    if b.is_ascii_whitespace() {
+                        break;
+                    }
+                    if b == b'\'' || b == b'"' {
+                        quote = Some(b);
+                        i += 1;
+                    } else if b == b'\\' && i + 1 < bytes.len() && !cfg!(windows) {
+                        let next = input[i + 1..].chars().next().unwrap();
+                        unescaped.push(next);
+                        i += 1 + next.len_utf8();
+                    } else {
+                        let ch = input[i..].chars().next().unwrap();
+                        unescaped.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+        }
+        tokens.push(ShellToken { start, unescaped });
+    }
+
+    (tokens, ended_with_ws)
+}
+
+fn cached_path_commands() -> &'static [String] {
+    static CACHE: OnceLock<Vec<String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut seen = HashSet::new();
+        for builtin in [
+            "cd", "echo", "export", "unset", "alias", "source", "history", "clear", "exit", "pwd",
+            "which", "type", "set", "jobs", "fg", "bg", "kill", "pushd", "popd", "env",
+        ] {
+            seen.insert(builtin.to_string());
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if seen.len() >= 4_000 {
+                    break;
+                }
+                let Ok(entries) = fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if seen.len() >= 4_000 {
+                        break;
+                    }
+                    let path = entry.path();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let Ok(meta) = fs::metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+                            continue;
+                        }
+                        if let Some(name) = entry.file_name().to_str() {
+                            seen.insert(name.to_string());
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        let Ok(meta) = fs::metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                            continue;
+                        };
+                        if matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "exe" | "cmd" | "bat" | "ps1" | "com"
+                        ) && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                        {
+                            seen.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut list: Vec<String> = seen.into_iter().collect();
+        list.sort_by_key(|a| a.to_lowercase());
+        list
+    })
+}
+
+fn is_explicit_path_token(partial: &str) -> bool {
+    partial.starts_with("./")
+        || partial.starts_with(".\\")
+        || partial.starts_with("../")
+        || partial.starts_with("..\\")
+        || partial.starts_with('/')
+        || partial.starts_with("~/")
+        || partial.starts_with("~\\")
+        || partial.contains('/')
+        || partial.contains('\\')
+}
+
+fn should_complete_path(cmd: &str, sub: &str, arg_pos: usize, partial: &str) -> bool {
+    if arg_pos == 0 {
+        return is_explicit_path_token(partial);
+    }
+    matches!(
+        cmd,
+        "cd" | "ls" | "cat" | "rm" | "mv" | "cp" | "open" | "vim" | "nvim" | "code"
+    ) || (cmd == "git" && sub == "add" && arg_pos >= 2)
+        || is_explicit_path_token(partial)
+}
+
+fn split_dir_and_name_prefix(partial: &str) -> (&str, &str) {
+    match partial.rfind(['/', '\\']) {
+        Some(idx) => (&partial[..=idx], &partial[idx + 1..]),
+        None => ("", partial),
+    }
+}
+
+fn resolve_target_dir(dir_prefix: &str, cwd: &str) -> Option<PathBuf> {
+    if cwd.is_empty() {
+        return None;
+    }
+    if dir_prefix.is_empty() {
+        Some(PathBuf::from(cwd))
+    } else if let Some(rest) = dir_prefix
+        .strip_prefix("~/")
+        .or_else(|| dir_prefix.strip_prefix("~\\"))
+    {
+        let home = crate::platform::home_dir()?;
+        if rest.is_empty() {
+            Some(home)
+        } else {
+            Some(home.join(rest))
+        }
+    } else if Path::new(dir_prefix).is_absolute() {
+        Some(PathBuf::from(dir_prefix))
+    } else {
+        Some(PathBuf::from(cwd).join(dir_prefix))
+    }
+}
+
+pub fn path_completion_target_dir(input: &str, cwd: &str) -> Option<PathBuf> {
+    if input.is_empty() || input.contains('\n') || cwd.is_empty() {
+        return None;
+    }
+    let (tokens, ends_with_space) = split_shell_tokens(input);
+    if tokens.is_empty() {
+        return None;
+    }
+    let partial = if ends_with_space {
+        ""
+    } else {
+        tokens.last().unwrap().unescaped.as_str()
+    };
+    let cmd = tokens[0].unescaped.as_str();
+    let arg_pos = if ends_with_space {
+        tokens.len()
+    } else {
+        tokens.len() - 1
+    };
+    let sub = if tokens.len() >= 2 {
+        tokens[1].unescaped.as_str()
+    } else {
+        ""
+    };
+    if !should_complete_path(cmd, sub, arg_pos, partial) {
+        return None;
+    }
+    let (dir_prefix, _) = split_dir_and_name_prefix(partial);
+    resolve_target_dir(dir_prefix, cwd)
+}
+
+pub fn read_dir_entries_for_completion(dir: &Path) -> Vec<(String, bool)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten().take(1_000) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.path().is_dir();
+        out.push((name, is_dir));
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn suggest(
     input: &str,
     ctx: &ProjectContext,
     history: &[String],
     max_items: usize,
+) -> Vec<CompletionItem> {
+    suggest_with_dir_cache(input, ctx, history, max_items, None)
+}
+
+pub fn suggest_with_dir_cache(
+    input: &str,
+    ctx: &ProjectContext,
+    history: &[String],
+    max_items: usize,
+    dir_cache: Option<&DirEntriesCache>,
 ) -> Vec<CompletionItem> {
     if input.is_empty() || input.contains('\n') || max_items == 0 {
         return Vec::new();
@@ -231,8 +486,7 @@ pub fn suggest(
         return Vec::new();
     }
     let leading_ws = &input[..input.len() - trimmed_start.len()];
-    let ends_with_space = trimmed_start.ends_with(' ');
-    let tokens: Vec<&str> = trimmed_start.split_whitespace().collect();
+    let (tokens, ends_with_space) = split_shell_tokens(input);
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -240,13 +494,12 @@ pub fn suggest(
     let (base_prefix, partial) = if ends_with_space {
         (input.to_string(), "")
     } else {
-        let last = tokens.last().copied().unwrap_or("");
-        let cut = input.len() - last.len();
-        (input[..cut].to_string(), last)
+        let last = tokens.last().unwrap();
+        (input[..last.start].to_string(), last.unescaped.as_str())
     };
 
     let mut contextual: Vec<CompletionItem> = Vec::new();
-    let cmd = tokens[0];
+    let cmd = tokens[0].unescaped.as_str();
     let arg_pos = if ends_with_space {
         tokens.len()
     } else {
@@ -254,12 +507,48 @@ pub fn suggest(
     };
 
     if arg_pos == 0 {
-        // Still typing the command name itself; history matches are best here.
+        // Offer history matches first, then ./script paths and $PATH executables.
         push_history_matches(input, history, max_items, &mut contextual);
-        return contextual;
+        if is_explicit_path_token(partial) {
+            suggest_paths(&base_prefix, partial, &ctx.cwd, false, dir_cache, &mut contextual);
+        }
+        if !partial.is_empty() {
+            for name in cached_path_commands() {
+                if starts_with_icase(name, partial) {
+                    contextual.push(CompletionItem {
+                        label: name.clone(),
+                        description: "command".to_string(),
+                        full_command: format!("{base_prefix}{name}"),
+                        cursor_back: 0,
+                        kind: CompletionKind::Subcommand,
+                    });
+                    if contextual.len() >= max_items * 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(max_items);
+        for item in contextual {
+            if item.full_command == input {
+                continue;
+            }
+            if seen.insert(item.full_command.clone()) {
+                out.push(item);
+                if out.len() >= max_items {
+                    break;
+                }
+            }
+        }
+        return out;
     }
 
-    let sub = if tokens.len() >= 2 { tokens[1] } else { "" };
+    let sub = if tokens.len() >= 2 {
+        tokens[1].unescaped.as_str()
+    } else {
+        ""
+    };
 
     match cmd {
         "npm" => suggest_npm(
@@ -405,19 +694,11 @@ pub fn suggest(
     }
 
     // Path completions for common file/dir commands or explicit path tokens.
-    let wants_path = matches!(
-        cmd,
-        "cd" | "ls" | "cat" | "rm" | "mv" | "cp" | "open" | "vim" | "nvim" | "code"
-    ) || (cmd == "git" && sub == "add" && arg_pos >= 2)
-        || partial.starts_with("./")
-        || partial.starts_with("../")
-        || partial.starts_with('/')
-        || partial.starts_with("~/")
-        || partial.contains('/');
+    let wants_path = should_complete_path(cmd, sub, arg_pos, partial);
 
     if wants_path {
         let dirs_only = cmd == "cd";
-        suggest_paths(&base_prefix, partial, &ctx.cwd, dirs_only, &mut contextual);
+        suggest_paths(&base_prefix, partial, &ctx.cwd, dirs_only, dir_cache, &mut contextual);
     }
 
     // History prefix matches (up to 3).
@@ -641,10 +922,11 @@ fn suggest_git(
             }
             for branch in &ctx.git_branches {
                 if starts_with_icase(branch, partial) {
+                    let escaped = crate::platform::escape_shell_arg(branch);
                     out.push(CompletionItem {
                         label: branch.clone(),
                         description: "local branch".to_string(),
-                        full_command: format!("{base_prefix}{branch}"),
+                        full_command: format!("{base_prefix}{escaped}"),
                         cursor_back: 0,
                         kind: CompletionKind::Branch,
                     });
@@ -739,10 +1021,11 @@ fn suggest_git(
             );
             for branch in &ctx.git_branches {
                 if starts_with_icase(branch, partial) {
+                    let escaped = crate::platform::escape_shell_arg(branch);
                     out.push(CompletionItem {
                         label: branch.clone(),
                         description: "local branch".to_string(),
-                        full_command: format!("{base_prefix}{branch}"),
+                        full_command: format!("{base_prefix}{escaped}"),
                         cursor_back: 0,
                         kind: CompletionKind::Branch,
                     });
@@ -758,70 +1041,52 @@ fn suggest_paths(
     partial: &str,
     cwd: &str,
     dirs_only: bool,
+    dir_cache: Option<&DirEntriesCache>,
     out: &mut Vec<CompletionItem>,
 ) {
-    if cwd.is_empty() {
-        return;
-    }
-
-    let (dir_prefix, name_prefix) = match partial.rfind(['/', '\\']) {
-        Some(idx) => (&partial[..=idx], &partial[idx + 1..]),
-        None => ("", partial),
-    };
-
+    let (dir_prefix, name_prefix) = split_dir_and_name_prefix(partial);
     let sep = if dir_prefix.contains('\\') { '\\' } else { '/' };
-
-    let target_dir = if dir_prefix.is_empty() {
-        PathBuf::from(cwd)
-    } else if let Some(rest) = dir_prefix
-        .strip_prefix("~/")
-        .or_else(|| dir_prefix.strip_prefix("~\\"))
-    {
-        let Some(home) = crate::platform::home_dir() else {
-            return;
-        };
-        if rest.is_empty() {
-            home
-        } else {
-            home.join(rest)
-        }
-    } else if Path::new(dir_prefix).is_absolute() {
-        PathBuf::from(dir_prefix)
-    } else {
-        PathBuf::from(cwd).join(dir_prefix)
+    let Some(target_dir) = resolve_target_dir(dir_prefix, cwd) else {
+        return;
     };
 
-    let Ok(entries) = fs::read_dir(&target_dir) else {
-        return;
+    let owned_entries;
+    let entries: &[(String, bool)] = match dir_cache {
+        Some(cache) if cache.dir == target_dir => &cache.entries,
+        Some(_) => return,
+        None => {
+            owned_entries = read_dir_entries_for_completion(&target_dir);
+            &owned_entries
+        }
     };
 
     let show_hidden = name_prefix.starts_with('.');
     let mut dirs = Vec::new();
     let mut files = Vec::new();
 
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for (name, is_dir) in entries {
+        let is_dir = *is_dir;
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        if !starts_with_icase(&name, name_prefix) {
+        if !starts_with_icase(name, name_prefix) {
             continue;
         }
-        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
         if dirs_only && !is_dir {
             continue;
         }
-        let escaped = escape_path_spaces(&format!("{dir_prefix}{name}"));
+        let raw_path = if is_dir {
+            format!("{dir_prefix}{name}{sep}")
+        } else {
+            format!("{dir_prefix}{name}")
+        };
+        let escaped = escape_completion_path(&raw_path);
         let display = if is_dir {
             format!("{name}{sep}")
         } else {
-            name
+            name.clone()
         };
-        let full = if is_dir {
-            format!("{base_prefix}{escaped}{sep}")
-        } else {
-            format!("{base_prefix}{escaped}")
-        };
+        let full = format!("{base_prefix}{escaped}");
         let item = CompletionItem {
             label: display,
             description: if is_dir { "directory" } else { "file" }.to_string(),
@@ -836,24 +1101,37 @@ fn suggest_paths(
         }
     }
 
-    dirs.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
-    files.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    dirs.sort_by_key(|a| a.label.to_lowercase());
+    files.sort_by_key(|a| a.label.to_lowercase());
     out.extend(dirs.into_iter().take(6));
     out.extend(files.into_iter().take(4));
 }
 
-fn escape_path_spaces(path: &str) -> String {
-    if path.contains(' ') {
-        #[cfg(windows)]
-        {
-            format!("\"{path}\"")
+pub(crate) fn escape_completion_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("~/{}", escape_completion_path_inner(rest));
+    }
+    if let Some(rest) = path.strip_prefix("~\\") {
+        return format!("~\\{}", escape_completion_path_inner(rest));
+    }
+    escape_completion_path_inner(path)
+}
+
+fn escape_completion_path_inner(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        crate::platform::escape_powershell_arg(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let is_safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-');
+        if path.bytes().all(is_safe) {
+            return path.to_string();
         }
-        #[cfg(not(windows))]
-        {
-            path.replace(' ', "\\ ")
+        if path.bytes().all(|b| is_safe(b) || b == b' ') {
+            return path.replace(' ', "\\ ");
         }
-    } else {
-        path.to_string()
+        crate::platform::escape_posix_arg(path)
     }
 }
 
@@ -1025,5 +1303,100 @@ mod tests {
         assert_eq!(branch_items[0].full_command, "git switch feat/tabs");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escapes_adversarial_completion_paths_and_follows_symlinks() {
+        #[cfg(not(windows))]
+        {
+            assert_eq!(escape_completion_path("My Docs/"), "My\\ Docs/");
+            assert_eq!(escape_completion_path("~/My Docs/"), "~/My\\ Docs/");
+            assert_eq!(escape_completion_path("a;touch pwn"), "'a;touch pwn'");
+            assert_eq!(escape_completion_path("$(id)/file"), "'$(id)/file'");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(escape_completion_path(r"My Docs\"), r"'My Docs\'");
+            assert_eq!(escape_completion_path(r"~\My Docs\"), r"~\'My Docs\'");
+            assert_eq!(escape_completion_path("a;whoami"), "'a;whoami'");
+        }
+
+        let mut ctx = mock_ctx();
+        ctx.git_branches = vec!["feat;touch$(id)".to_string()];
+        let branch_items = suggest("git switch feat", &ctx, &[], 6);
+        assert_eq!(branch_items[0].full_command, "git switch 'feat;touch$(id)'");
+
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("termite-symlink-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let target = dir.join("real_dir");
+            fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("link_dir")).unwrap();
+
+            let mut sym_ctx = mock_ctx();
+            sym_ctx.cwd = dir.to_string_lossy().into_owned();
+            let items = suggest("cd link", &sym_ctx, &[], 6);
+            assert!(items.iter().any(|i| i.label == "link_dir/"));
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn completes_spaced_paths_quoted_paths_and_command_names() {
+        let dir = std::env::temp_dir().join(format!("termite-spaced-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("My Docs").join("sub_folder")).unwrap();
+        fs::write(dir.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+
+        let mut ctx = mock_ctx();
+        ctx.cwd = dir.to_string_lossy().into_owned();
+
+        #[cfg(not(windows))]
+        {
+            let escaped = suggest("cd My\\ Docs/su", &ctx, &[], 6);
+            assert_eq!(escaped[0].full_command, "cd My\\ Docs/sub_folder/");
+            assert_eq!(ghost_suffix("cd My\\ Docs/su", &escaped[0]), Some("b_folder/"));
+        }
+
+        let quoted = suggest("cd \"My Docs/su", &ctx, &[], 6);
+        assert!(quoted.iter().any(|i| i.label == "sub_folder/"));
+
+        let script = suggest("./ru", &ctx, &[], 6);
+        assert!(script.iter().any(|i| i.label == "run.sh"));
+
+        let cmds = suggest("ech", &ctx, &[], 6);
+        assert!(cmds.iter().any(|i| i.full_command == "echo"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggest_with_dir_cache_uses_prefetched_entries_without_disk_access() {
+        let mut ctx = mock_ctx();
+        ctx.cwd = "/nonexistent-termite-virtual-cwd".to_string();
+        let target = path_completion_target_dir("cd src/", &ctx.cwd).expect("target dir");
+        assert_eq!(target, PathBuf::from("/nonexistent-termite-virtual-cwd/src/"));
+
+        let cache = DirEntriesCache {
+            dir: target,
+            entries: vec![
+                ("alpha".to_string(), true),
+                ("readme.md".to_string(), false),
+            ],
+        };
+        let items = suggest_with_dir_cache("cd src/a", &ctx, &[], 6, Some(&cache));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].full_command, "cd src/alpha/");
+
+        // Mismatched cache must skip synchronous disk reads and return no path items.
+        let wrong_cache = DirEntriesCache {
+            dir: PathBuf::from("/other"),
+            entries: vec![("alpha".to_string(), true)],
+        };
+        let miss = suggest_with_dir_cache("cd src/a", &ctx, &[], 6, Some(&wrong_cache));
+        assert!(miss.is_empty());
     }
 }

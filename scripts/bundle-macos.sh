@@ -10,6 +10,8 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 cd "$ROOT_DIR"
 
+VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
+
 # Precompile Metal shaders using full Xcode if available for fastest launch.
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer" cargo build --release --no-default-features
@@ -24,7 +26,7 @@ cp "$ROOT_DIR/target/release/termite" "$MACOS_DIR/termite"
 chmod +x "$MACOS_DIR/termite"
 cp "$ROOT_DIR/assets/Termite.icns" "$RESOURCES_DIR/Termite.icns"
 
-cat > "$CONTENTS_DIR/Info.plist" << 'PLIST'
+cat > "$CONTENTS_DIR/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -46,9 +48,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${VERSION}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
@@ -62,10 +64,7 @@ PLIST
 SIGN_IDENTITY="${TERMITE_SIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
   VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-  SIGN_IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | awk '/^[[:space:]]*[0-9]+\).*Rafi Adityawarman/ {print $2; exit}')"
-  if [ -z "$SIGN_IDENTITY" ]; then
-    SIGN_IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | awk '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')"
-  fi
+  SIGN_IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | awk '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')"
 fi
 if [ -z "$SIGN_IDENTITY" ]; then
   SIGN_IDENTITY="-"

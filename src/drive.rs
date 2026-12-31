@@ -1,38 +1,60 @@
 //! Termite Drive: saved personal workflows, runnable notebooks, and project script discovery.
 //!
-//! Persists user workflows/notebooks to `~/.config/termite/drive.json` using `serde_json::Value`
-//! so zero extra proc-macro dependencies are needed.
+//! Persists user workflows/notebooks to `~/.config/termite/drive.json`.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use crate::completions::ProjectContext;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn default_folder() -> String {
+    "Personal".to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowItem {
+    #[serde(default)]
     pub id: u64,
     pub name: String,
     pub command: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub builtin: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotebookStep {
+    #[serde(default)]
     pub heading: String,
+    #[serde(default)]
     pub note: String,
+    #[serde(default)]
     pub command: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotebookItem {
+    #[serde(default)]
     pub id: u64,
     pub title: String,
+    #[serde(default = "default_folder")]
     pub folder: String,
+    #[serde(default)]
     pub steps: Vec<NotebookStep>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DriveStoreWire {
+    #[serde(default)]
+    workflows: Vec<WorkflowItem>,
+    #[serde(default)]
+    notebooks: Vec<NotebookItem>,
+    #[serde(default)]
+    recent_folders: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,159 +164,52 @@ impl DriveStore {
     }
 
     pub fn from_json_str(raw: &str, path: Option<PathBuf>) -> Option<Self> {
-        let val: Value = serde_json::from_str(raw).ok()?;
+        let mut wire: DriveStoreWire = serde_json::from_str(raw).ok()?;
         let mut max_id = 100u64;
 
-        let mut workflows = Vec::new();
-        if let Some(arr) = val.get("workflows").and_then(Value::as_array) {
-            for item in arr {
-                let id = item.get("id").and_then(Value::as_u64).unwrap_or_else(|| {
-                    max_id += 1;
-                    max_id
-                });
-                max_id = max_id.max(id);
-                let name = item.get("name").and_then(Value::as_str)?.to_string();
-                let command = item.get("command").and_then(Value::as_str)?.to_string();
-                let description = item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let builtin = item
-                    .get("builtin")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                workflows.push(WorkflowItem {
-                    id,
-                    name,
-                    command,
-                    description,
-                    builtin,
-                });
+        for w in &wire.workflows {
+            max_id = max_id.max(w.id);
+        }
+        for nb in &wire.notebooks {
+            max_id = max_id.max(nb.id);
+        }
+        for w in &mut wire.workflows {
+            if w.id == 0 {
+                max_id += 1;
+                w.id = max_id;
             }
         }
-
-        let mut notebooks = Vec::new();
-        if let Some(arr) = val.get("notebooks").and_then(Value::as_array) {
-            for nb in arr {
-                let id = nb.get("id").and_then(Value::as_u64).unwrap_or_else(|| {
-                    max_id += 1;
-                    max_id
-                });
-                max_id = max_id.max(id);
-                let title = nb.get("title").and_then(Value::as_str)?.to_string();
-                let folder = nb
-                    .get("folder")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Personal")
-                    .to_string();
-                let mut steps = Vec::new();
-                if let Some(step_arr) = nb.get("steps").and_then(Value::as_array) {
-                    for st in step_arr {
-                        let heading = st
-                            .get("heading")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let note = st
-                            .get("note")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let command = st
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        steps.push(NotebookStep {
-                            heading,
-                            note,
-                            command,
-                        });
-                    }
-                }
-                notebooks.push(NotebookItem {
-                    id,
-                    title,
-                    folder,
-                    steps,
-                });
+        for nb in &mut wire.notebooks {
+            if nb.id == 0 {
+                max_id += 1;
+                nb.id = max_id;
             }
         }
-
-        let mut recent_folders = Vec::new();
-        if let Some(arr) = val.get("recent_folders").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str()
-                    && !s.is_empty()
-                {
-                    recent_folders.push(s.to_string());
-                }
-            }
-        }
+        wire.recent_folders.retain(|s| !s.is_empty());
 
         Some(Self {
-            workflows,
-            notebooks,
-            recent_folders,
+            workflows: wire.workflows,
+            notebooks: wire.notebooks,
+            recent_folders: wire.recent_folders,
             next_id: max_id + 1,
             path,
         })
     }
 
     pub fn to_json_string(&self) -> String {
-        let workflows: Vec<Value> = self
-            .workflows
-            .iter()
-            .map(|w| {
-                json!({
-                    "id": w.id,
-                    "name": w.name,
-                    "command": w.command,
-                    "description": w.description,
-                    "builtin": w.builtin,
-                })
-            })
-            .collect();
-        let notebooks: Vec<Value> = self
-            .notebooks
-            .iter()
-            .map(|nb| {
-                let steps: Vec<Value> = nb
-                    .steps
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "heading": s.heading,
-                            "note": s.note,
-                            "command": s.command,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "id": nb.id,
-                    "title": nb.title,
-                    "folder": nb.folder,
-                    "steps": steps,
-                })
-            })
-            .collect();
-        serde_json::to_string_pretty(&json!({
-            "workflows": workflows,
-            "notebooks": notebooks,
-            "recent_folders": self.recent_folders,
-        }))
-        .unwrap_or_default()
+        let wire = DriveStoreWire {
+            workflows: self.workflows.clone(),
+            notebooks: self.notebooks.clone(),
+            recent_folders: self.recent_folders.clone(),
+        };
+        serde_json::to_string_pretty(&wire).unwrap_or_default()
     }
 
     pub fn save_to_disk(&self) {
         let Some(path) = &self.path else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, self.to_json_string());
+        let _ = crate::platform::atomic_write(path, self.to_json_string().as_bytes());
     }
 
     pub fn add_workflow(&mut self, name: String, command: String, description: String) {
@@ -331,6 +246,84 @@ impl DriveStore {
         self.save_to_disk();
     }
 
+    pub fn update_workflow(&mut self, id: u64, name: String, command: String, description: String) {
+        let trimmed_cmd = command.trim();
+        if trimmed_cmd.is_empty() {
+            return;
+        }
+        if let Some(wf) = self.workflows.iter_mut().find(|w| w.id == id && !w.builtin) {
+            wf.name = if name.trim().is_empty() {
+                trimmed_cmd
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                name.trim().to_string()
+            };
+            wf.command = trimmed_cmd.to_string();
+            wf.description = description;
+            self.save_to_disk();
+        }
+    }
+
+    pub fn add_notebook(&mut self, title: String) -> Option<u64> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.notebooks.push(NotebookItem {
+            id,
+            title: trimmed.to_string(),
+            folder: "Personal".to_string(),
+            steps: Vec::new(),
+        });
+        self.save_to_disk();
+        Some(id)
+    }
+
+    pub fn delete_notebook(&mut self, id: u64) {
+        self.notebooks.retain(|n| n.id != id);
+        self.save_to_disk();
+    }
+
+    pub fn add_notebook_step(
+        &mut self,
+        notebook_id: u64,
+        heading: String,
+        note: String,
+        command: String,
+    ) {
+        let trimmed_cmd = command.trim();
+        if trimmed_cmd.is_empty() {
+            return;
+        }
+        if let Some(nb) = self.notebooks.iter_mut().find(|n| n.id == notebook_id) {
+            let step_heading = if heading.trim().is_empty() {
+                format!("{}. Step", nb.steps.len() + 1)
+            } else {
+                heading.trim().to_string()
+            };
+            nb.steps.push(NotebookStep {
+                heading: step_heading,
+                note: note.trim().to_string(),
+                command: trimmed_cmd.to_string(),
+            });
+            self.save_to_disk();
+        }
+    }
+
+    pub fn delete_notebook_step(&mut self, notebook_id: u64, step_idx: usize) {
+        if let Some(nb) = self.notebooks.iter_mut().find(|n| n.id == notebook_id)
+            && step_idx < nb.steps.len()
+        {
+            nb.steps.remove(step_idx);
+            self.save_to_disk();
+        }
+    }
+
     pub fn record_folder(&mut self, folder: &str) {
         let trimmed = folder.trim();
         if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
@@ -352,7 +345,7 @@ impl DriveStore {
         self.save_to_disk();
     }
 
-    pub fn list_dir_entries(cwd: &str, max_items: usize) -> Vec<DirEntryItem> {
+    pub fn list_dir_entries(cwd: &str, max_items: usize, show_hidden: bool) -> Vec<DirEntryItem> {
         if cwd.is_empty() {
             return Vec::new();
         }
@@ -363,10 +356,10 @@ impl DriveStore {
         let mut files = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if !show_hidden && name.starts_with('.') {
                 continue;
             }
-            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            let is_dir = entry.path().is_dir();
             let item = DirEntryItem {
                 name,
                 full_path: entry.path().to_string_lossy().into_owned(),
@@ -378,8 +371,8 @@ impl DriveStore {
                 files.push(item);
             }
         }
-        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        dirs.sort_by_key(|a| a.name.to_lowercase());
+        files.sort_by_key(|a| a.name.to_lowercase());
         dirs.extend(files);
         dirs.truncate(max_items);
         dirs
@@ -568,5 +561,56 @@ mod tests {
         assert_eq!((rows[0].name.as_str(), rows[0].depth, rows[0].is_expanded), ("src", 0, true));
         assert_eq!((rows[1].name.as_str(), rows[1].depth, rows[1].is_dir), ("main.rs", 1, false));
         assert_eq!((rows[2].name.as_str(), rows[2].depth, rows[2].is_dir), ("Cargo.toml", 0, false));
+    }
+
+    #[test]
+    fn crud_workflows_and_notebooks_and_dotfiles_filter() {
+        let mut store = DriveStore::with_defaults(None);
+        store.add_workflow(
+            "Check".to_string(),
+            "cargo check".to_string(),
+            "Quick check".to_string(),
+        );
+        let wf_id = store.workflows[0].id;
+        store.update_workflow(
+            wf_id,
+            "Clippy".to_string(),
+            "cargo clippy".to_string(),
+            "Lint".to_string(),
+        );
+        assert_eq!(store.workflows[0].name, "Clippy");
+        assert_eq!(store.workflows[0].command, "cargo clippy");
+        store.delete_workflow(wf_id);
+        assert!(store.workflows.iter().all(|w| w.id != wf_id));
+
+        let nb_id = store.add_notebook("Deploy".to_string()).expect("add notebook");
+        store.add_notebook_step(
+            nb_id,
+            "Build".to_string(),
+            "Release build".to_string(),
+            "cargo build --release".to_string(),
+        );
+        let nb = store.notebooks.iter().find(|n| n.id == nb_id).unwrap();
+        assert_eq!(nb.steps.len(), 1);
+        store.delete_notebook_step(nb_id, 0);
+        assert!(store.notebooks.iter().find(|n| n.id == nb_id).unwrap().steps.is_empty());
+        store.delete_notebook(nb_id);
+        assert!(store.notebooks.iter().all(|n| n.id != nb_id));
+
+        let dir = std::env::temp_dir().join(format!("termite-dotfiles-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".env"), "KEY=1").unwrap();
+        fs::write(dir.join("visible.txt"), "ok").unwrap();
+
+        let hidden_off = DriveStore::list_dir_entries(dir.to_str().unwrap(), 20, false);
+        assert_eq!(hidden_off.len(), 1);
+        assert_eq!(hidden_off[0].name, "visible.txt");
+
+        let hidden_on = DriveStore::list_dir_entries(dir.to_str().unwrap(), 20, true);
+        assert_eq!(hidden_on.len(), 2);
+        assert!(hidden_on.iter().any(|e| e.name == ".env"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

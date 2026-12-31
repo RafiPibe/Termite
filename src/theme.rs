@@ -1,7 +1,14 @@
-//! Termite theme palette (dark slate + warm amber) and ANSI color resolution.
+//! Termite theme presets (Dark, Light, High Contrast) and ANSI color resolution.
+
+use std::sync::OnceLock;
 
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
-use gpui::{AnyView, App, Hsla, Render, Rgba, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    AnyView, App, Hsla, Render, Rgba, SharedString, Window, div, prelude::*, px, rgb, rgba,
+};
+use parking_lot::RwLock;
+
+use crate::config::ThemePreset;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -12,12 +19,16 @@ pub struct Theme {
     pub bg_input: Rgba,
     pub bg_tab_active: Rgba,
     pub bg_tab_hover: Rgba,
+    pub bg_elevated: Rgba,
+    pub bg_surface: Rgba,
     pub border_subtle: Rgba,
+    pub border_strong: Rgba,
     pub border_focus: Rgba,
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
     pub text_muted: Rgba,
     pub accent: Rgba,
+    pub accent_text: Rgba,
     pub success: Rgba,
     pub danger: Rgba,
     pub selection: Rgba,
@@ -28,10 +39,19 @@ pub struct Theme {
     pub syn_operator: Rgba,
     pub syn_comment: Rgba,
     pub ansi: [Rgba; 16],
+    pub is_light: bool,
 }
 
-impl Default for Theme {
-    fn default() -> Self {
+impl Theme {
+    pub fn preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::Dark => Self::dark(),
+            ThemePreset::Light => Self::light(),
+            ThemePreset::HighContrast => Self::high_contrast(),
+        }
+    }
+
+    pub fn dark() -> Self {
         Self {
             #[cfg(target_os = "macos")]
             bg_window: rgba(0x16181DC4),
@@ -52,12 +72,16 @@ impl Default for Theme {
             bg_tab_hover: rgba(0x23273099),
             #[cfg(not(target_os = "macos"))]
             bg_tab_hover: rgb(0x232730),
+            bg_elevated: rgb(0x181C24),
+            bg_surface: rgb(0x13161D),
             border_subtle: rgba(0x3A415088),
+            border_strong: rgb(0x363E4F),
             border_focus: rgb(0x3B82F6),
             text_primary: rgb(0xECEFF4),
             text_secondary: rgb(0xB4BCCB),
-            text_muted: rgb(0x8892A6),
+            text_muted: rgb(0x94A0B4),
             accent: rgb(0x3B82F6),
+            accent_text: rgb(0x93C5FD),
             success: rgb(0x57C478),
             danger: rgb(0xE06C75),
             selection: rgba(0x3B82F640),
@@ -66,10 +90,10 @@ impl Default for Theme {
             syn_flag: rgb(0x60A5FA),
             syn_string: rgb(0xE5B567),
             syn_operator: rgb(0xE07A82),
-            syn_comment: rgb(0x687082),
+            syn_comment: rgb(0x8B95AA),
             ansi: [
                 // Normal 0..8
-                rgb(0x1A202C), // black
+                rgb(0x434C5E), // black
                 rgb(0xE06C75), // red
                 rgb(0x57C478), // green
                 rgb(0xE5B567), // yellow
@@ -78,7 +102,7 @@ impl Default for Theme {
                 rgb(0x56B6C2), // cyan
                 rgb(0xD8DEE9), // white
                 // Bright 8..16
-                rgb(0x5C6578), // bright black
+                rgb(0x8B95A8), // bright black
                 rgb(0xEE8A92), // bright red
                 rgb(0x78D994), // bright green
                 rgb(0xF2C266), // bright yellow
@@ -87,11 +111,151 @@ impl Default for Theme {
                 rgb(0x76CFD9), // bright cyan
                 rgb(0xF8FAFC), // bright white
             ],
+            is_light: false,
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            bg_window: rgb(0xF6F8FA),
+            bg_pane: rgb(0xFFFFFF),
+            bg_block: rgb(0xFFFFFF),
+            bg_block_header: rgba(0x2563EB12),
+            bg_input: rgb(0xEEF2F6),
+            bg_tab_active: rgb(0xFFFFFF),
+            bg_tab_hover: rgb(0xE5EAF2),
+            bg_elevated: rgb(0xFFFFFF),
+            bg_surface: rgb(0xEDF1F7),
+            border_subtle: rgb(0xCBD5E1),
+            border_strong: rgb(0x94A3B8),
+            border_focus: rgb(0x2563EB),
+            text_primary: rgb(0x0F172A),
+            text_secondary: rgb(0x334155),
+            text_muted: rgb(0x475569),
+            accent: rgb(0x2563EB),
+            accent_text: rgb(0x1D4ED8),
+            success: rgb(0x15803D),
+            danger: rgb(0xDC2626),
+            selection: rgba(0x2563EB33),
+            cursor: rgb(0x2563EB),
+            syn_command: rgb(0x15803D),
+            syn_flag: rgb(0x1D4ED8),
+            syn_string: rgb(0xB45309),
+            syn_operator: rgb(0xBE123C),
+            syn_comment: rgb(0x475569),
+            ansi: [
+                // Normal 0..8
+                rgb(0x0F172A), // black
+                rgb(0xB91C1C), // red
+                rgb(0x15803D), // green
+                rgb(0xA16207), // yellow
+                rgb(0x1D4ED8), // blue
+                rgb(0x7E22CE), // magenta
+                rgb(0x0E7490), // cyan
+                rgb(0x334155), // white
+                // Bright 8..16
+                rgb(0x475569), // bright black
+                rgb(0xDC2626), // bright red
+                rgb(0x166534), // bright green
+                rgb(0x92400E), // bright yellow
+                rgb(0x2563EB), // bright blue
+                rgb(0x9333EA), // bright magenta
+                rgb(0x0369A1), // bright cyan
+                rgb(0x1E293B), // bright white
+            ],
+            is_light: true,
+        }
+    }
+
+    pub fn high_contrast() -> Self {
+        Self {
+            bg_window: rgb(0x0B0D12),
+            bg_pane: rgb(0x0B0D12),
+            bg_block: rgb(0x11141C),
+            bg_block_header: rgba(0x60A5FA1E),
+            bg_input: rgb(0x090B10),
+            bg_tab_active: rgb(0x1E2433),
+            bg_tab_hover: rgb(0x171C28),
+            bg_elevated: rgb(0x141822),
+            bg_surface: rgb(0x0D1017),
+            border_subtle: rgb(0x64748B),
+            border_strong: rgb(0x94A3B8),
+            border_focus: rgb(0x60A5FA),
+            text_primary: rgb(0xFFFFFF),
+            text_secondary: rgb(0xE2E8F0),
+            text_muted: rgb(0xCBD5E1),
+            accent: rgb(0x60A5FA),
+            accent_text: rgb(0xBFDBFE),
+            success: rgb(0x4ADE80),
+            danger: rgb(0xF87171),
+            selection: rgba(0x60A5FA55),
+            cursor: rgb(0x93C5FD),
+            syn_command: rgb(0x4ADE80),
+            syn_flag: rgb(0x93C5FD),
+            syn_string: rgb(0xFCD34D),
+            syn_operator: rgb(0xFCA5A5),
+            syn_comment: rgb(0xB0BCCF),
+            ansi: [
+                // Normal 0..8
+                rgb(0x64748B), // black
+                rgb(0xFCA5A5), // red
+                rgb(0x86EFAC), // green
+                rgb(0xFDE047), // yellow
+                rgb(0x93C5FD), // blue
+                rgb(0xE9D5FF), // magenta
+                rgb(0x67E8F9), // cyan
+                rgb(0xF1F5F9), // white
+                // Bright 8..16
+                rgb(0xA8B3C5), // bright black
+                rgb(0xFECACA), // bright red
+                rgb(0xBBF7D0), // bright green
+                rgb(0xFEF08A), // bright yellow
+                rgb(0xBFDBFE), // bright blue
+                rgb(0xF3E8FF), // bright magenta
+                rgb(0xA5F3FC), // bright cyan
+                rgb(0xFFFFFF), // bright white
+            ],
+            is_light: false,
+        }
+    }
+
+    pub fn hover_overlay(&self) -> Rgba {
+        if self.is_light {
+            rgba(0x0000000E)
+        } else {
+            rgba(0xFFFFFF12)
+        }
+    }
+
+    pub fn subtle_fill(&self) -> Rgba {
+        if self.is_light {
+            rgba(0x00000008)
+        } else {
+            rgba(0xFFFFFF0D)
+        }
+    }
+
+    pub fn accent_fill(&self) -> Rgba {
+        if self.is_light {
+            rgba(0x2563EB20)
+        } else {
+            rgba(0x3B82F626)
         }
     }
 }
 
-pub fn mono_font_family() -> &'static str {
+impl Default for Theme {
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
+fn mono_font_override_slot() -> &'static RwLock<Option<SharedString>> {
+    static MONO_FONT_OVERRIDE: OnceLock<RwLock<Option<SharedString>>> = OnceLock::new();
+    MONO_FONT_OVERRIDE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn default_mono_font_family() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "Menlo"
@@ -103,6 +267,22 @@ pub fn mono_font_family() -> &'static str {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         "monospace"
+    }
+}
+
+pub fn set_mono_font_override(family: Option<&str>) {
+    let next = family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| SharedString::from(s.to_string()));
+    *mono_font_override_slot().write() = next;
+}
+
+pub fn mono_font_family() -> SharedString {
+    if let Some(custom) = mono_font_override_slot().read().clone() {
+        custom
+    } else {
+        SharedString::from(default_mono_font_family())
     }
 }
 
@@ -131,6 +311,12 @@ pub fn resolve_color(color: Color, is_fg: bool, theme: &Theme) -> Hsla {
     }
 }
 
+fn dim_rgba(c: Rgba) -> Hsla {
+    let mut h: Hsla = c.into();
+    h.l *= 0.72;
+    h
+}
+
 fn resolve_named(named: NamedColor, is_fg: bool, theme: &Theme) -> Hsla {
     match named {
         NamedColor::Black => theme.ansi[0].into(),
@@ -141,15 +327,22 @@ fn resolve_named(named: NamedColor, is_fg: bool, theme: &Theme) -> Hsla {
         NamedColor::Magenta => theme.ansi[5].into(),
         NamedColor::Cyan => theme.ansi[6].into(),
         NamedColor::White => theme.ansi[7].into(),
-        NamedColor::BrightBlack | NamedColor::DimBlack => theme.ansi[8].into(),
-        NamedColor::BrightRed | NamedColor::DimRed => theme.ansi[9].into(),
-        NamedColor::BrightGreen | NamedColor::DimGreen => theme.ansi[10].into(),
-        NamedColor::BrightYellow | NamedColor::DimYellow => theme.ansi[11].into(),
-        NamedColor::BrightBlue | NamedColor::DimBlue => theme.ansi[12].into(),
-        NamedColor::BrightMagenta | NamedColor::DimMagenta => theme.ansi[13].into(),
-        NamedColor::BrightCyan | NamedColor::DimCyan => theme.ansi[14].into(),
+        NamedColor::DimBlack => dim_rgba(theme.ansi[0]),
+        NamedColor::DimRed => dim_rgba(theme.ansi[1]),
+        NamedColor::DimGreen => dim_rgba(theme.ansi[2]),
+        NamedColor::DimYellow => dim_rgba(theme.ansi[3]),
+        NamedColor::DimBlue => dim_rgba(theme.ansi[4]),
+        NamedColor::DimMagenta => dim_rgba(theme.ansi[5]),
+        NamedColor::DimCyan => dim_rgba(theme.ansi[6]),
+        NamedColor::BrightBlack => theme.ansi[8].into(),
+        NamedColor::BrightRed => theme.ansi[9].into(),
+        NamedColor::BrightGreen => theme.ansi[10].into(),
+        NamedColor::BrightYellow => theme.ansi[11].into(),
+        NamedColor::BrightBlue => theme.ansi[12].into(),
+        NamedColor::BrightMagenta => theme.ansi[13].into(),
+        NamedColor::BrightCyan => theme.ansi[14].into(),
         NamedColor::BrightWhite => theme.ansi[15].into(),
-        NamedColor::DimWhite => theme.text_secondary.into(),
+        NamedColor::DimWhite => dim_rgba(theme.ansi[7]),
         NamedColor::Foreground | NamedColor::BrightForeground => theme.text_primary.into(),
         NamedColor::DimForeground => theme.text_secondary.into(),
         NamedColor::Background => {
@@ -391,5 +584,73 @@ mod tests {
             folder_name_with(r"C:\Users\Rafi\Projects\", Some(r"C:\Users\Rafi"), true),
             "Projects"
         );
+    }
+
+    #[test]
+    fn dim_ansi_colors_differ_from_bright_colors() {
+        let theme = Theme::default();
+        assert_ne!(
+            resolve_color(Color::Named(NamedColor::DimRed), true, &theme),
+            resolve_color(Color::Named(NamedColor::BrightRed), true, &theme)
+        );
+        assert_ne!(
+            resolve_color(Color::Named(NamedColor::DimBlue), true, &theme),
+            resolve_color(Color::Named(NamedColor::BrightBlue), true, &theme)
+        );
+        assert_ne!(
+            resolve_color(Color::Named(NamedColor::DimCyan), true, &theme),
+            resolve_color(Color::Named(NamedColor::Cyan), true, &theme)
+        );
+    }
+
+    fn relative_luminance(c: Rgba) -> f32 {
+        fn linearize(v: f32) -> f32 {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+    }
+
+    fn contrast_ratio(fg: Rgba, bg: Rgba) -> f32 {
+        let bg_rgb = if bg.a < 0.99 {
+            Rgba {
+                r: bg.r * bg.a + 0.086 * (1.0 - bg.a),
+                g: bg.g * bg.a + 0.094 * (1.0 - bg.a),
+                b: bg.b * bg.a + 0.114 * (1.0 - bg.a),
+                a: 1.0,
+            }
+        } else {
+            bg
+        };
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg_rgb);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn wcag_contrast_passes_for_all_theme_presets() {
+        for preset in ThemePreset::all() {
+            let t = Theme::preset(preset);
+            for (bg_name, bg) in [("bg_block", t.bg_block), ("bg_input", t.bg_input)] {
+                for (fg_name, fg) in [
+                    ("text_primary", t.text_primary),
+                    ("text_secondary", t.text_secondary),
+                    ("text_muted", t.text_muted),
+                    ("syn_comment", t.syn_comment),
+                    ("ansi[8]", t.ansi[8]),
+                ] {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{} contrast {fg_name} on {bg_name} = {ratio:.2} (< 4.5)",
+                        preset.label()
+                    );
+                }
+            }
+        }
     }
 }

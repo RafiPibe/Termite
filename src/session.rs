@@ -1,30 +1,38 @@
 //! Workspace session persistence (`~/.config/termite/session.json`).
 //!
 //! Saves and restores open tabs, split pane trees, pane working directories,
-//! pane view modes, sidebar state, and recent command blocks using `serde_json::Value`.
+//! pane view modes, sidebar state, and recent command blocks.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
-use crate::split_tree::{PaneId, SplitDirection, SplitNode};
+use crate::split_tree::{PaneId, SplitNode};
 use crate::terminal_engine::{BlockStatus, CommandBlock, StyledLine};
 
 pub const MAX_SAVED_BLOCKS_PER_PANE: usize = 25;
 pub const MAX_SAVED_LINES_PER_BLOCK: usize = 150;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedBlock {
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
     pub cwd: String,
+    #[serde(default)]
     pub exit_code: Option<i32>,
+    #[serde(default)]
     pub duration_ms: u64,
+    #[serde(default)]
     pub collapsed: bool,
+    #[serde(default)]
     pub used_alt_screen: bool,
+    #[serde(default)]
     pub truncated_lines: usize,
+    #[serde(default)]
     pub lines: Vec<String>,
 }
 
@@ -78,18 +86,23 @@ impl SavedBlock {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedPane {
     pub id: PaneId,
+    #[serde(default)]
     pub cwd: String,
+    #[serde(default)]
     pub is_classic: bool,
+    #[serde(default)]
     pub blocks: Vec<SavedBlock>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedTab {
     pub root: SplitNode,
     pub active_pane: PaneId,
+    #[serde(default)]
+    pub custom_title: Option<String>,
     pub panes: Vec<SavedPane>,
 }
 
@@ -103,6 +116,39 @@ pub struct SavedSession {
     pub tabs: Vec<SavedTab>,
 }
 
+fn default_version() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sidebar_width() -> f32 {
+    crate::workspace::DEFAULT_SIDEBAR_WIDTH
+}
+
+fn default_font_size() -> f32 {
+    13.5
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedSessionWire {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    active_tab: usize,
+    #[serde(default = "default_true")]
+    sidebar_open: bool,
+    #[serde(default = "default_sidebar_width")]
+    sidebar_width: f32,
+    #[serde(default)]
+    sidebar_is_drive: bool,
+    #[serde(default = "default_font_size")]
+    font_size: f32,
+    tabs: Vec<SavedTab>,
+}
+
 impl SavedSession {
     pub fn load() -> Option<Self> {
         let path = default_session_path()?;
@@ -114,248 +160,62 @@ impl SavedSession {
         let Some(path) = default_session_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, self.to_json_string());
+        let _ = crate::platform::atomic_write(&path, self.to_json_string().as_bytes());
     }
 
     pub fn to_json_string(&self) -> String {
-        let tabs: Vec<Value> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                let panes: Vec<Value> = tab
-                    .panes
-                    .iter()
-                    .map(|p| {
-                        let blocks: Vec<Value> = p
-                            .blocks
-                            .iter()
-                            .map(|b| {
-                                json!({
-                                    "command": b.command,
-                                    "cwd": b.cwd,
-                                    "exit_code": b.exit_code,
-                                    "duration_ms": b.duration_ms,
-                                    "collapsed": b.collapsed,
-                                    "used_alt_screen": b.used_alt_screen,
-                                    "truncated_lines": b.truncated_lines,
-                                    "lines": b.lines,
-                                })
-                            })
-                            .collect();
-                        json!({
-                            "id": p.id,
-                            "cwd": p.cwd,
-                            "is_classic": p.is_classic,
-                            "blocks": blocks,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "root": split_node_to_json(&tab.root),
-                    "active_pane": tab.active_pane,
-                    "panes": panes,
-                })
-            })
-            .collect();
-
-        serde_json::to_string_pretty(&json!({
-            "version": 1,
-            "active_tab": self.active_tab,
-            "sidebar_open": self.sidebar_open,
-            "sidebar_width": self.sidebar_width,
-            "sidebar_is_drive": self.sidebar_is_drive,
-            "font_size": self.font_size,
-            "tabs": tabs,
-        }))
-        .unwrap_or_default()
+        let wire = SavedSessionWire {
+            version: 1,
+            active_tab: self.active_tab,
+            sidebar_open: self.sidebar_open,
+            sidebar_width: self.sidebar_width,
+            sidebar_is_drive: self.sidebar_is_drive,
+            font_size: self.font_size,
+            tabs: self.tabs.clone(),
+        };
+        serde_json::to_string_pretty(&wire).unwrap_or_default()
     }
 
     pub fn from_json_str(raw: &str) -> Option<Self> {
-        let val: Value = serde_json::from_str(raw).ok()?;
-        let tabs_arr = val.get("tabs")?.as_array()?;
-        if tabs_arr.is_empty() {
+        let wire: SavedSessionWire = serde_json::from_str(raw).ok()?;
+        if wire.tabs.is_empty() {
             return None;
         }
 
-        let mut tabs = Vec::with_capacity(tabs_arr.len());
-        for tab_val in tabs_arr {
-            let root = split_node_from_json(tab_val.get("root")?)?;
-            let active_pane = tab_val.get("active_pane").and_then(Value::as_u64)?;
-            let panes_arr = tab_val.get("panes")?.as_array()?;
-
-            let mut panes = Vec::with_capacity(panes_arr.len());
-            for pane_val in panes_arr {
-                let id = pane_val.get("id").and_then(Value::as_u64)?;
-                let cwd = pane_val
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let is_classic = pane_val
-                    .get("is_classic")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let mut blocks = Vec::new();
-                if let Some(blocks_arr) = pane_val.get("blocks").and_then(Value::as_array) {
-                    for b in blocks_arr {
-                        let command = b
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let bcwd = b
-                            .get("cwd")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let exit_code = b
-                            .get("exit_code")
-                            .and_then(Value::as_i64)
-                            .map(|c| c as i32);
-                        let duration_ms = b
-                            .get("duration_ms")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let collapsed = b
-                            .get("collapsed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let used_alt_screen = b
-                            .get("used_alt_screen")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let truncated_lines = b
-                            .get("truncated_lines")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize;
-                        let lines = b
-                            .get("lines")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        blocks.push(SavedBlock {
-                            command,
-                            cwd: bcwd,
-                            exit_code,
-                            duration_ms,
-                            collapsed,
-                            used_alt_screen,
-                            truncated_lines,
-                            lines,
-                        });
-                    }
-                }
-                panes.push(SavedPane {
-                    id,
-                    cwd,
-                    is_classic,
-                    blocks,
-                });
-            }
-
-            let leaf_ids = root.pane_ids();
+        let mut tabs = Vec::with_capacity(wire.tabs.len());
+        for mut tab in wire.tabs {
+            let leaf_ids = tab.root.pane_ids();
             if leaf_ids.is_empty()
                 || !leaf_ids
                     .iter()
-                    .all(|leaf| panes.iter().any(|p| p.id == *leaf))
+                    .all(|leaf| tab.panes.iter().any(|p| p.id == *leaf))
             {
                 continue;
             }
-            let valid_active = if leaf_ids.contains(&active_pane) {
-                active_pane
-            } else {
-                leaf_ids[0]
-            };
-
-            tabs.push(SavedTab {
-                root,
-                active_pane: valid_active,
-                panes,
-            });
+            if !leaf_ids.contains(&tab.active_pane) {
+                tab.active_pane = leaf_ids[0];
+            }
+            tab.custom_title = tab
+                .custom_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            tabs.push(tab);
         }
 
         if tabs.is_empty() {
             return None;
         }
 
-        let active_tab = val
-            .get("active_tab")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-
         Some(Self {
-            active_tab: active_tab.min(tabs.len() - 1),
-            sidebar_open: val
-                .get("sidebar_open")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            sidebar_width: val
-                .get("sidebar_width")
-                .and_then(Value::as_f64)
-                .map(|w| w as f32)
-                .unwrap_or(crate::workspace::DEFAULT_SIDEBAR_WIDTH),
-            sidebar_is_drive: val
-                .get("sidebar_is_drive")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            font_size: val
-                .get("font_size")
-                .and_then(Value::as_f64)
-                .map(|f| f as f32)
-                .unwrap_or(13.5),
+            active_tab: wire.active_tab.min(tabs.len() - 1),
+            sidebar_open: wire.sidebar_open,
+            sidebar_width: wire.sidebar_width,
+            sidebar_is_drive: wire.sidebar_is_drive,
+            font_size: wire.font_size,
             tabs,
         })
-    }
-}
-
-fn split_node_to_json(node: &SplitNode) -> Value {
-    match node {
-        SplitNode::Leaf(id) => json!({ "type": "leaf", "id": id }),
-        SplitNode::Split {
-            direction,
-            ratio,
-            first,
-            second,
-        } => json!({
-            "type": "split",
-            "direction": match direction {
-                SplitDirection::Horizontal => "horizontal",
-                SplitDirection::Vertical => "vertical",
-            },
-            "ratio": ratio,
-            "first": split_node_to_json(first),
-            "second": split_node_to_json(second),
-        }),
-    }
-}
-
-fn split_node_from_json(val: &Value) -> Option<SplitNode> {
-    match val.get("type")?.as_str()? {
-        "leaf" => Some(SplitNode::Leaf(val.get("id")?.as_u64()?)),
-        "split" => {
-            let direction = match val.get("direction")?.as_str()? {
-                "horizontal" => SplitDirection::Horizontal,
-                "vertical" => SplitDirection::Vertical,
-                _ => return None,
-            };
-            let ratio = val.get("ratio")?.as_f64()? as f32;
-            let first = split_node_from_json(val.get("first")?)?;
-            let second = split_node_from_json(val.get("second")?)?;
-            Some(SplitNode::Split {
-                direction,
-                ratio: ratio.clamp(0.15, 0.85),
-                first: Box::new(first),
-                second: Box::new(second),
-            })
-        }
-        _ => None,
     }
 }
 
@@ -366,6 +226,7 @@ fn default_session_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::split_tree::SplitDirection;
 
     #[test]
     fn round_trips_session_with_splits_and_blocks() {
@@ -380,6 +241,7 @@ mod tests {
             tabs: vec![SavedTab {
                 root,
                 active_pane: 11,
+                custom_title: Some("Backend".to_string()),
                 panes: vec![
                     SavedPane {
                         id: 10,
@@ -407,6 +269,10 @@ mod tests {
         };
 
         let raw = session.to_json_string();
+        assert!(raw.contains("\"type\": \"split\""));
+        assert!(raw.contains("\"direction\": \"horizontal\""));
+        assert!(raw.contains("\"type\": \"leaf\""));
+
         let parsed = SavedSession::from_json_str(&raw).expect("parse session json");
         assert_eq!(parsed.active_tab, 0);
         assert!(!parsed.sidebar_open);
@@ -414,6 +280,7 @@ mod tests {
         assert!(parsed.sidebar_is_drive);
         assert_eq!(parsed.tabs.len(), 1);
         assert_eq!(parsed.tabs[0].active_pane, 11);
+        assert_eq!(parsed.tabs[0].custom_title.as_deref(), Some("Backend"));
         assert_eq!(parsed.tabs[0].panes[0].blocks[0].command, "ls -la");
         assert_eq!(parsed.tabs[0].panes[0].blocks[0].lines, vec!["total 0"]);
         assert!(parsed.tabs[0].panes[1].is_classic);

@@ -3,22 +3,51 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString,
-    Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, font,
-    point, prelude::*, px, relative, size,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollEvent, ShapedLine,
+    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    fill, font, point, prelude::*, px, relative, size,
 };
-use unicode_segmentation::UnicodeSegmentation;
+use parking_lot::Mutex;
 
-use crate::completions::{CompletionItem, CompletionKind, ProjectContext, ghost_suffix, suggest};
+use crate::completions::{
+    CompletionItem, CompletionKind, DirEntriesCache, ProjectContext, ghost_suffix,
+    path_completion_target_dir, read_dir_entries_for_completion, suggest_with_dir_cache,
+};
+use crate::text_buffer::{
+    advance_chars, cursor_offset as buf_cursor_offset, line_end_offset, line_start_offset,
+    next_grapheme, next_word_boundary, normalize_line_endings, previous_grapheme,
+    previous_word_boundary, select_to_offset, utf8_offset_to_utf16, utf8_range_from_utf16,
+    utf8_range_to_utf16,
+};
 use crate::theme::{Theme, mono_font_family};
 
 const MAX_HISTORY: usize = 500;
 const MAX_SUGGESTIONS: usize = 6;
+const MAX_UNDO: usize = 100;
+const MAX_REVERSE_MATCHES: usize = 8;
+const DIR_CACHE_TTL: Duration = Duration::from_secs(3);
+
+pub type SharedHistory = Arc<Mutex<Vec<String>>>;
+
+pub fn new_shared_history() -> SharedHistory {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+pub fn load_shell_history_entries() -> Vec<String> {
+    load_shell_history(MAX_HISTORY)
+}
+
+#[allow(dead_code)]
+pub fn load_shared_history() -> SharedHistory {
+    Arc::new(Mutex::new(load_shell_history(MAX_HISTORY)))
+}
 
 actions!(
     command_input,
@@ -55,9 +84,13 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Undo,
+        Redo,
+        ReverseSearch,
         Submit,
         Newline,
         Interrupt,
+        Eof,
         Clear,
     ]
 );
@@ -67,6 +100,23 @@ pub enum CommandInputEvent {
     Submit(String),
     Clear,
     Interrupt,
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+struct EditSnapshot {
+    content: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ReverseSearchState {
+    query: String,
+    saved_content: String,
+    saved_range: Range<usize>,
+    matches: Vec<String>,
+    selected: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -86,11 +136,18 @@ pub struct CommandInput {
     last_lines: Vec<ShapedInputLine>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
+    scroll_x: Pixels,
+    scroll_y: Pixels,
     is_selecting: bool,
-    history: Vec<String>,
+    history: SharedHistory,
     history_index: Option<usize>,
     draft_before_history: String,
+    undo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
+    reverse_search: Option<ReverseSearchState>,
     project_ctx: ProjectContext,
+    dir_cache: Option<(Instant, DirEntriesCache)>,
+    dir_cache_inflight: Option<PathBuf>,
     suggestions: Vec<CompletionItem>,
     selected_suggestion: usize,
     suggestions_dismissed: bool,
@@ -108,7 +165,13 @@ impl Focusable for CommandInput {
 }
 
 impl CommandInput {
-    pub fn new(initial_cwd: &str, font_size: f32, theme: Theme, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_cwd: &str,
+        history: SharedHistory,
+        font_size: f32,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: String::new(),
@@ -119,11 +182,21 @@ impl CommandInput {
             last_lines: Vec::new(),
             last_bounds: None,
             last_line_height: px((font_size * 1.45).ceil()),
+            scroll_x: px(0.0),
+            scroll_y: px(0.0),
             is_selecting: false,
-            history: load_shell_history(MAX_HISTORY),
+            history,
             history_index: None,
             draft_before_history: String::new(),
-            project_ctx: ProjectContext::load(initial_cwd),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            reverse_search: None,
+            project_ctx: ProjectContext {
+                cwd: initial_cwd.to_string(),
+                ..Default::default()
+            },
+            dir_cache: None,
+            dir_cache_inflight: None,
             suggestions: Vec::new(),
             selected_suggestion: 0,
             suggestions_dismissed: false,
@@ -133,15 +206,211 @@ impl CommandInput {
         }
     }
 
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
+    }
+
+    fn record_undo(&mut self) {
+        let snap = EditSnapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        };
+        if self.undo_stack.last().is_some_and(|l| l.content == snap.content) {
+            return;
+        }
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > MAX_UNDO {
+            let excess = self.undo_stack.len() - MAX_UNDO;
+            self.undo_stack.drain(0..excess);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn restore_snapshot(&mut self, snap: EditSnapshot, window: &Window, cx: &mut Context<Self>) {
+        self.content = snap.content;
+        let len = self.content.len();
+        self.selected_range = snap.selected_range.start.min(len)..snap.selected_range.end.min(len);
+        self.selection_reversed = snap.selection_reversed;
+        self.marked_range = None;
+        self.history_index = None;
+        self.suggestions_dismissed = false;
+        self.selected_suggestion = 0;
+        self.suggestion_navigated = false;
+        self.refresh_suggestions(cx);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prev) = self.undo_stack.pop() else {
+            return;
+        };
+        let cur = EditSnapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        };
+        self.redo_stack.push(cur);
+        self.restore_snapshot(prev, window, cx);
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.redo_stack.pop() else {
+            return;
+        };
+        let cur = EditSnapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        };
+        self.undo_stack.push(cur);
+        self.restore_snapshot(next, window, cx);
+    }
+
+    fn reverse_search(&mut self, _: &ReverseSearch, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rs) = &mut self.reverse_search {
+            if !rs.matches.is_empty() {
+                rs.selected = (rs.selected + 1) % rs.matches.len();
+            }
+            cx.notify();
+            return;
+        }
+        let matches = filter_reverse_history(&self.history.lock(), "", MAX_REVERSE_MATCHES);
+        self.reverse_search = Some(ReverseSearchState {
+            query: String::new(),
+            saved_content: self.content.clone(),
+            saved_range: self.selected_range.clone(),
+            matches,
+            selected: 0,
+        });
+        cx.notify();
+    }
+
+    fn update_reverse_search_matches(&mut self) {
+        if let Some(rs) = &mut self.reverse_search {
+            rs.matches =
+                filter_reverse_history(&self.history.lock(), &rs.query, MAX_REVERSE_MATCHES);
+            if rs.selected >= rs.matches.len() {
+                rs.selected = 0;
+            }
+        }
+    }
+
+    fn accept_reverse_search(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(rs) = self.reverse_search.take() else {
+            return false;
+        };
+        let chosen = rs.matches.get(rs.selected).cloned();
+        if let Some(cmd) = chosen {
+            self.record_undo();
+            self.content = cmd;
+            let end = self.content.len();
+            self.selected_range = end..end;
+            self.selection_reversed = false;
+            self.history_index = None;
+            self.refresh_suggestions(cx);
+            window.notify_text_input_changed(&self.focus_handle);
+        }
+        cx.notify();
+        true
+    }
+
+    fn cancel_reverse_search(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(rs) = self.reverse_search.take() else {
+            return false;
+        };
+        self.content = rs.saved_content;
+        let len = self.content.len();
+        self.selected_range = rs.saved_range.start.min(len)..rs.saved_range.end.min(len);
+        self.selection_reversed = false;
+        self.refresh_suggestions(cx);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+        true
+    }
+
+    fn eof(&mut self, _: &Eof, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() && self.reverse_search.is_none() {
+            cx.emit(CommandInputEvent::Eof);
+        }
+    }
+
     pub fn set_font_size(&mut self, font_size: f32) {
         self.font_size = font_size;
     }
 
-    pub fn set_cwd(&mut self, cwd: &str) {
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    pub fn set_cwd(&mut self, cwd: &str, cx: &mut Context<Self>) {
         if cwd != self.project_ctx.cwd {
-            self.project_ctx = ProjectContext::load(cwd);
-            self.refresh_suggestions();
+            self.project_ctx = ProjectContext {
+                cwd: cwd.to_string(),
+                ..Default::default()
+            };
+            self.dir_cache = None;
+            self.dir_cache_inflight = None;
+            self.refresh_suggestions(cx);
         }
+    }
+
+    pub fn set_project_context(&mut self, ctx: ProjectContext, cx: &mut Context<Self>) {
+        let cwd_changed = ctx.cwd != self.project_ctx.cwd;
+        self.project_ctx = ctx;
+        if cwd_changed {
+            self.dir_cache = None;
+            self.dir_cache_inflight = None;
+        }
+        self.refresh_suggestions(cx);
+    }
+
+    pub fn insert_text_at_cursor(
+        &mut self,
+        text: &str,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.record_undo();
+        let len = self.content.len();
+        let start = self.selected_range.start.min(len);
+        let end = self.selected_range.end.min(len);
+        let needs_space = start == end
+            && start > 0
+            && self.content[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| {
+                    !c.is_whitespace() && !matches!(c, '=' | '/' | '\\' | '\'' | '"' | '(' | ':')
+                });
+        let inserted = if needs_space {
+            format!(" {text}")
+        } else {
+            text.to_string()
+        };
+        self.content = format!(
+            "{}{inserted}{}",
+            &self.content[..start],
+            &self.content[end..]
+        );
+        let cursor = start + inserted.len();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.history_index = None;
+        self.reverse_search = None;
+        self.suggestions_dismissed = false;
+        self.selected_suggestion = 0;
+        self.suggestion_navigated = false;
+        self.refresh_suggestions(cx);
+        if let Some(win) = window {
+            win.notify_text_input_changed(&self.focus_handle);
+        }
+        cx.notify();
     }
 
     pub fn current_content(&self) -> String {
@@ -149,16 +418,20 @@ impl CommandInput {
     }
 
     pub fn set_content(&mut self, text: &str, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.content != text {
+            self.record_undo();
+        }
         self.content = text.to_string();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
         self.history_index = None;
+        self.reverse_search = None;
         self.suggestions_dismissed = false;
         self.selected_suggestion = 0;
         self.suggestion_navigated = false;
-        self.refresh_suggestions();
+        self.refresh_suggestions(cx);
         if let Some(win) = window {
             win.notify_text_input_changed(&self.focus_handle);
         }
@@ -166,20 +439,72 @@ impl CommandInput {
     }
 
     fn has_visible_suggestions(&self) -> bool {
-        !self.suggestions_dismissed && !self.suggestions.is_empty() && !self.content.is_empty()
+        self.reverse_search.is_none()
+            && !self.suggestions_dismissed
+            && !self.suggestions.is_empty()
+            && !self.content.is_empty()
     }
 
-    fn refresh_suggestions(&mut self) {
+    fn recompute_suggestions(&mut self) {
         if self.content.is_empty() || self.content.contains('\n') {
             self.suggestions.clear();
             self.selected_suggestion = 0;
             self.suggestion_navigated = false;
             return;
         }
-        self.suggestions = suggest(&self.content, &self.project_ctx, &self.history, MAX_SUGGESTIONS);
+        let empty_cache = DirEntriesCache::default();
+        let cache_ref = self
+            .dir_cache
+            .as_ref()
+            .map(|(_, c)| c)
+            .unwrap_or(&empty_cache);
+        let hist = self.history.lock();
+        self.suggestions = suggest_with_dir_cache(
+            &self.content,
+            &self.project_ctx,
+            &hist,
+            MAX_SUGGESTIONS,
+            Some(cache_ref),
+        );
+        drop(hist);
         if self.selected_suggestion >= self.suggestions.len() {
             self.selected_suggestion = 0;
         }
+    }
+
+    fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
+        if let Some(target_dir) = path_completion_target_dir(&self.content, &self.project_ctx.cwd) {
+            let is_fresh = self
+                .dir_cache
+                .as_ref()
+                .is_some_and(|(at, c)| c.dir == target_dir && at.elapsed() < DIR_CACHE_TTL);
+            if !is_fresh && self.dir_cache_inflight.as_ref() != Some(&target_dir) {
+                self.dir_cache_inflight = Some(target_dir.clone());
+                let dir_bg = target_dir.clone();
+                cx.spawn(async move |this, cx| {
+                    let entries = cx
+                        .background_executor()
+                        .spawn(async move { read_dir_entries_for_completion(&dir_bg) })
+                        .await;
+                    let _ = this.update(cx, |input, cx| {
+                        if input.dir_cache_inflight.as_ref() == Some(&target_dir) {
+                            input.dir_cache_inflight = None;
+                        }
+                        input.dir_cache = Some((
+                            Instant::now(),
+                            DirEntriesCache {
+                                dir: target_dir,
+                                entries,
+                            },
+                        ));
+                        input.recompute_suggestions();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        self.recompute_suggestions();
     }
 
     fn active_ghost_suffix(&self) -> Option<&str> {
@@ -199,6 +524,7 @@ impl CommandInput {
         let Some(item) = self.suggestions.get(idx).cloned() else {
             return false;
         };
+        self.record_undo();
         self.content = item.full_command;
         let cursor = self.content.len().saturating_sub(item.cursor_back);
         self.selected_range = cursor..cursor;
@@ -208,7 +534,7 @@ impl CommandInput {
         self.suggestions_dismissed = false;
         self.selected_suggestion = 0;
         self.suggestion_navigated = false;
-        self.refresh_suggestions();
+        self.refresh_suggestions(cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
         true
@@ -220,6 +546,10 @@ impl CommandInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reverse_search.is_some() {
+            self.accept_reverse_search(window, cx);
+            return;
+        }
         if self.has_visible_suggestions() {
             self.apply_suggestion_index(self.selected_suggestion, window, cx);
         }
@@ -231,6 +561,13 @@ impl CommandInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(rs) = &mut self.reverse_search {
+            if !rs.matches.is_empty() {
+                rs.selected = (rs.selected + 1) % rs.matches.len();
+                cx.notify();
+            }
+            return;
+        }
         if !self.suggestions.is_empty() {
             self.suggestions_dismissed = false;
             self.suggestion_navigated = true;
@@ -245,6 +582,13 @@ impl CommandInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(rs) = &mut self.reverse_search {
+            if !rs.matches.is_empty() {
+                rs.selected = (rs.selected + rs.matches.len() - 1) % rs.matches.len();
+                cx.notify();
+            }
+            return;
+        }
         if !self.suggestions.is_empty() {
             self.suggestions_dismissed = false;
             self.suggestion_navigated = true;
@@ -257,9 +601,12 @@ impl CommandInput {
     fn dismiss_suggestions(
         &mut self,
         _: &DismissSuggestions,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.cancel_reverse_search(window, cx) {
+            return;
+        }
         if !self.suggestions.is_empty() && !self.suggestions_dismissed {
             self.suggestions_dismissed = true;
             self.suggestion_navigated = false;
@@ -272,6 +619,8 @@ impl CommandInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.0);
+        self.scroll_y = px(0.0);
         self.history_index = None;
         self.draft_before_history.clear();
         self.suggestions.clear();
@@ -287,23 +636,34 @@ impl CommandInput {
         if trimmed.is_empty() {
             return;
         }
-        if self.history.last().is_some_and(|last| last == trimmed) {
+        let mut hist = self.history.lock();
+        if hist.last().is_some_and(|last| last == trimmed) {
             return;
         }
-        self.history.push(trimmed.to_string());
-        if self.history.len() > MAX_HISTORY {
-            let excess = self.history.len() - MAX_HISTORY;
-            self.history.drain(0..excess);
+        hist.push(trimmed.to_string());
+        if hist.len() > MAX_HISTORY {
+            let excess = hist.len() - MAX_HISTORY;
+            hist.drain(0..excess);
         }
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reverse_search.is_some() {
+            self.accept_reverse_search(window, cx);
+            return;
+        }
         if self.suggestion_navigated && self.has_visible_suggestions() {
             self.apply_suggestion_index(self.selected_suggestion, window, cx);
             return;
         }
+        if self.content.trim().is_empty() {
+            self.reset(window, cx);
+            return;
+        }
         let cmd = self.content.clone();
         self.push_history(&cmd);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.reset(window, cx);
         cx.emit(CommandInputEvent::Submit(cmd));
     }
@@ -313,7 +673,18 @@ impl CommandInput {
     }
 
     fn interrupt(&mut self, _: &Interrupt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_reverse_search(window, cx) {
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+            return;
+        }
         if !self.content.is_empty() {
+            self.record_undo();
             self.reset(window, cx);
         } else {
             cx.emit(CommandInputEvent::Interrupt);
@@ -333,6 +704,10 @@ impl CommandInput {
     }
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reverse_search.is_some() {
+            self.accept_reverse_search(window, cx);
+            return;
+        }
         // Smart Right arrow: accept inline ghost suggestion when cursor is at the end.
         if self.selected_range.is_empty()
             && self.cursor_offset() == self.content.len()
@@ -459,6 +834,13 @@ impl CommandInput {
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rs) = &mut self.reverse_search {
+            if !rs.matches.is_empty() {
+                rs.selected = (rs.selected + 1) % rs.matches.len();
+                cx.notify();
+            }
+            return;
+        }
         if let Some(target) = self.line_above_offset(self.cursor_offset()) {
             self.move_to(target, window, cx);
         } else if self.has_visible_suggestions() {
@@ -472,6 +854,13 @@ impl CommandInput {
     }
 
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rs) = &mut self.reverse_search {
+            if !rs.matches.is_empty() {
+                rs.selected = (rs.selected + rs.matches.len() - 1) % rs.matches.len();
+                cx.notify();
+            }
+            return;
+        }
         if let Some(target) = self.line_below_offset(self.cursor_offset()) {
             self.move_to(target, window, cx);
         } else if self.has_visible_suggestions() {
@@ -484,25 +873,29 @@ impl CommandInput {
     }
 
     fn history_prev(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.history.is_empty() {
+        let hist = self.history.lock();
+        if hist.is_empty() {
             return;
         }
         let next_idx = match self.history_index {
             None => {
                 self.draft_before_history = self.content.clone();
-                self.history.len() - 1
+                hist.len() - 1
             }
             Some(0) => 0,
             Some(i) => i - 1,
         };
+        let entry = hist[next_idx].clone();
+        drop(hist);
+        self.record_undo();
         self.history_index = Some(next_idx);
-        self.content = self.history[next_idx].clone();
+        self.content = entry;
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.suggestions_dismissed = false;
         self.suggestion_navigated = false;
-        self.refresh_suggestions();
+        self.refresh_suggestions(cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -511,25 +904,38 @@ impl CommandInput {
         let Some(idx) = self.history_index else {
             return;
         };
-        if idx + 1 >= self.history.len() {
+        let hist = self.history.lock();
+        let next_entry = if idx + 1 >= hist.len() {
+            None
+        } else {
+            Some((idx + 1, hist[idx + 1].clone()))
+        };
+        drop(hist);
+        self.record_undo();
+        if let Some((next_idx, entry)) = next_entry {
+            self.history_index = Some(next_idx);
+            self.content = entry;
+        } else {
             self.history_index = None;
             self.content = std::mem::take(&mut self.draft_before_history);
-        } else {
-            let next_idx = idx + 1;
-            self.history_index = Some(next_idx);
-            self.content = self.history[next_idx].clone();
         }
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.suggestions_dismissed = false;
         self.suggestion_navigated = false;
-        self.refresh_suggestions();
+        self.refresh_suggestions(cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rs) = &mut self.reverse_search {
+            rs.query.pop();
+            self.update_reverse_search_matches();
+            cx.notify();
+            return;
+        }
         if self.selected_range.is_empty() {
             let prev = previous_grapheme(&self.content, self.cursor_offset());
             if self.cursor_offset() == prev {
@@ -585,7 +991,8 @@ impl CommandInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace("\r\n", "\n"), window, cx);
+            let normalized = normalize_line_endings(&text);
+            self.replace_text_in_range(None, &normalized, window, cx);
         }
     }
 
@@ -645,11 +1052,7 @@ impl CommandInput {
     }
 
     fn cursor_offset(&self) -> usize {
-        if self.selection_reversed {
-            self.selected_range.start
-        } else {
-            self.selected_range.end
-        }
+        buf_cursor_offset(&self.selected_range, self.selection_reversed)
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -662,15 +1065,10 @@ impl CommandInput {
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         let clamped = offset.min(self.content.len());
-        if self.selection_reversed {
-            self.selected_range.start = clamped;
-        } else {
-            self.selected_range.end = clamped;
-        }
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
+        let (range, reversed) =
+            select_to_offset(&self.selected_range, self.selection_reversed, clamped);
+        self.selected_range = range;
+        self.selection_reversed = reversed;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -682,51 +1080,48 @@ impl CommandInput {
         let Some(bounds) = self.last_bounds else {
             return 0;
         };
-        if position.y < bounds.top() {
+        let rel_y = position.y - bounds.top() + self.scroll_y;
+        if rel_y < px(0.0) {
             return 0;
         }
-        let row = ((f32::from(position.y - bounds.top())) / f32::from(self.last_line_height))
+        let row = (f32::from(rel_y) / f32::from(self.last_line_height))
             .floor()
             .max(0.0) as usize;
         let line_idx = row.min(self.last_lines.len() - 1);
         let line = &self.last_lines[line_idx];
-        let local_x = (position.x - bounds.left()).max(px(0.0));
+        let local_x = (position.x - bounds.left() + self.scroll_x).max(px(0.0));
         let rel = line.shaped.closest_index_for_x(local_x).min(line.text.len());
         (line.byte_start + rel).min(self.content.len())
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8 = 0;
-        let mut utf16 = 0;
-        for ch in self.content.chars() {
-            if utf16 >= offset {
-                break;
-            }
-            utf16 += ch.len_utf16();
-            utf8 += ch.len_utf8();
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total_lines = self.content.split('\n').count();
+        if total_lines <= 8 {
+            return;
         }
-        utf8
+        let visible_h = self.last_line_height * 8.0;
+        let content_h = self.last_line_height * total_lines as f32;
+        let max_scroll = (content_h - visible_h).max(px(0.0));
+        let delta_y = event.delta.pixel_delta(self.last_line_height).y;
+        self.scroll_y = (self.scroll_y - delta_y).clamp(px(0.0), max_scroll);
+        cx.notify();
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16 = 0;
-        let mut utf8 = 0;
-        for ch in self.content.chars() {
-            if utf8 >= offset {
-                break;
-            }
-            utf8 += ch.len_utf8();
-            utf16 += ch.len_utf16();
-        }
-        utf16
+        utf8_offset_to_utf16(&self.content, offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+        utf8_range_to_utf16(&self.content, range)
     }
 
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
+        utf8_range_from_utf16(&self.content, range)
     }
 
     fn line_runs(
@@ -822,11 +1217,145 @@ impl CommandInput {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let focused = self.focus_handle.is_focused(window);
-        if focused && !self.suggestions_dismissed && !self.suggestions.is_empty() {
+        if !focused {
+            return None;
+        }
+        if let Some(rs) = &self.reverse_search {
+            return Some(self.render_reverse_search_bar(rs, cx).into_any_element());
+        }
+        if !self.suggestions_dismissed && !self.suggestions.is_empty() {
             Some(self.render_suggestion_bar(cx).into_any_element())
         } else {
             None
         }
+    }
+
+    fn render_reverse_search_bar(
+        &self,
+        rs: &ReverseSearchState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(8.0))
+            .bg(self.theme.bg_block)
+            .border_1()
+            .border_color(self.theme.border_focus)
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(self.theme.bg_surface)
+                    .border_b_1()
+                    .border_color(self.theme.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(self.theme.accent_text)
+                            .child("Reverse Search:"),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(12.0))
+                            .text_color(self.theme.text_primary)
+                            .child(format!("{}│", rs.query)),
+                    ),
+            );
+
+        if rs.matches.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(self.theme.text_muted)
+                    .child("No matching history entries"),
+            );
+        } else {
+            for (idx, entry) in rs.matches.iter().enumerate() {
+                let is_selected = idx == rs.selected;
+                let cmd_display = entry.replace('\n', " ↵ ");
+                list = list.child(
+                    div()
+                        .id(("rev-search-row", idx as u64))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .w_full()
+                        .h(px(26.0))
+                        .bg(if is_selected {
+                            self.theme.bg_tab_hover
+                        } else {
+                            self.theme.bg_elevated
+                        })
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(self.theme.bg_tab_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(rs) = &mut this.reverse_search {
+                                    rs.selected = idx;
+                                }
+                                this.accept_reverse_search(window, cx);
+                                this.focus_handle.focus(window, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.5))
+                                .h_full()
+                                .flex_shrink_0()
+                                .bg(if is_selected {
+                                    self.theme.accent
+                                } else {
+                                    self.theme.bg_elevated
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px(px(9.0))
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono_font_family())
+                                .text_size(px(12.0))
+                                .text_color(if is_selected {
+                                    self.theme.text_primary
+                                } else {
+                                    self.theme.text_secondary
+                                })
+                                .truncate()
+                                .child(cmd_display),
+                        ),
+                );
+            }
+        }
+
+        list.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .px(px(10.0))
+                .py(px(4.0))
+                .bg(self.theme.bg_surface)
+                .border_t_1()
+                .border_color(self.theme.border_subtle)
+                .text_size(px(10.5))
+                .text_color(self.theme.text_muted)
+                .child("type to filter · Ctrl+R / ↑ / ↓ cycle · ↵ / Tab accept · Esc cancel"),
+        )
     }
 
     fn render_suggestion_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -838,29 +1367,29 @@ impl CommandInput {
             .flex_col()
             .w_full()
             .rounded(px(8.0))
-            .bg(self.theme.bg_block)
+            .bg(self.theme.bg_elevated)
             .border_1()
-            .border_color(gpui::rgb(0x303746))
+            .border_color(self.theme.border_strong)
             .shadow_lg()
             .overflow_hidden();
 
         for (idx, item) in items.into_iter().enumerate() {
             let is_selected = idx == selected;
             let row_bg = if is_selected {
-                gpui::rgb(0x242A36)
+                self.theme.bg_tab_hover
             } else {
-                self.theme.bg_block
+                self.theme.bg_elevated
             };
             let stripe = if is_selected {
                 self.theme.accent
             } else {
-                self.theme.bg_block
+                self.theme.bg_elevated
             };
             let (badge_bg, badge_fg) = match item.kind {
                 CompletionKind::Script | CompletionKind::Flag => {
-                    (gpui::rgba(0x3B82F62E), gpui::rgb(0x93C5FD))
+                    (self.theme.accent_fill(), self.theme.accent_text)
                 }
-                _ => (gpui::rgba(0xFFFFFF12), self.theme.text_secondary),
+                _ => (self.theme.hover_overlay(), self.theme.text_secondary),
             };
 
             list = list.child(
@@ -873,7 +1402,7 @@ impl CommandInput {
                     .h(px(27.0))
                     .bg(row_bg)
                     .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(gpui::rgb(0x242A36)))
+                    .hover(|s| s.bg(self.theme.bg_tab_hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -949,12 +1478,16 @@ impl CommandInput {
                 .justify_end()
                 .px(px(10.0))
                 .py(px(4.0))
-                .bg(gpui::rgb(0x151820))
+                .bg(self.theme.bg_surface)
                 .border_t_1()
-                .border_color(gpui::rgb(0x2B313E))
+                .border_color(self.theme.border_subtle)
                 .text_size(px(10.5))
                 .text_color(self.theme.text_muted)
-                .child("↑ / ↓ pick · Tab / → / ↵ accept · Esc hide"),
+                .child(if self.suggestion_navigated {
+                    "↑ / ↓ pick · Tab / → / ↵ accept · Esc hide"
+                } else {
+                    "↑ / ↓ pick · Tab / → accept · ↵ run · Esc hide"
+                }),
         )
     }
 }
@@ -1027,6 +1560,16 @@ impl EntityInputHandler for CommandInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(rs) = &mut self.reverse_search {
+            if !new_text.is_empty() {
+                let first_line = new_text.replace('\n', " ");
+                rs.query.push_str(&first_line);
+                self.update_reverse_search_matches();
+                cx.notify();
+            }
+            return;
+        }
+        self.record_undo();
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -1047,7 +1590,7 @@ impl EntityInputHandler for CommandInput {
         self.suggestions_dismissed = false;
         self.selected_suggestion = 0;
         self.suggestion_navigated = false;
-        self.refresh_suggestions();
+        self.refresh_suggestions(cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1090,7 +1633,7 @@ impl EntityInputHandler for CommandInput {
         self.selection_reversed = false;
         self.suggestions_dismissed = false;
         self.suggestion_navigated = false;
-        self.refresh_suggestions();
+        self.refresh_suggestions(cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1155,6 +1698,8 @@ struct InputPrepaint {
     selection_quads: Vec<PaintQuad>,
     cursor_quad: Option<PaintQuad>,
     line_height: Pixels,
+    scroll_x: Pixels,
+    scroll_y: Pixels,
     is_placeholder: bool,
 }
 
@@ -1246,32 +1791,72 @@ impl Element for InputElement {
             }
         }
 
+        let mut scroll_x = input.scroll_x;
+        let mut scroll_y = input.scroll_y;
+        let mut cursor_row = 0usize;
+        let mut cursor_x = px(0.0);
+
+        if !is_placeholder {
+            let max_line_w = shaped_lines
+                .iter()
+                .map(|l| l.shaped.width)
+                .fold(px(0.0), Pixels::max);
+            for (row, line) in shaped_lines.iter().enumerate() {
+                let line_end = line.byte_start + line.text.len();
+                if cursor >= line.byte_start && cursor <= line_end {
+                    cursor_row = row;
+                    cursor_x = line.shaped.x_for_index(cursor - line.byte_start);
+                    break;
+                }
+            }
+            let view_w = (bounds.size.width - px(12.0)).max(px(20.0));
+            if max_line_w <= view_w {
+                scroll_x = px(0.0);
+            } else {
+                if cursor_x < scroll_x {
+                    scroll_x = cursor_x;
+                } else if cursor_x > scroll_x + view_w {
+                    scroll_x = cursor_x - view_w;
+                }
+                let max_sx = (max_line_w - view_w).max(px(0.0));
+                scroll_x = scroll_x.clamp(px(0.0), max_sx);
+            }
+            let total_h = line_height * shaped_lines.len() as f32;
+            let view_h = bounds.size.height.max(line_height);
+            if total_h <= view_h {
+                scroll_y = px(0.0);
+            } else {
+                let c_top = line_height * cursor_row as f32;
+                let c_bot = c_top + line_height;
+                if c_top < scroll_y {
+                    scroll_y = c_top;
+                } else if c_bot > scroll_y + view_h {
+                    scroll_y = c_bot - view_h;
+                }
+                let max_sy = (total_h - view_h).max(px(0.0));
+                scroll_y = scroll_y.clamp(px(0.0), max_sy);
+            }
+        } else {
+            scroll_x = px(0.0);
+            scroll_y = px(0.0);
+        }
+
         let mut selection_quads = Vec::new();
         let mut cursor_quad = None;
 
         if selected.is_empty() {
-            let target = if is_placeholder { 0 } else { cursor };
-            for (row, line) in shaped_lines.iter().enumerate() {
-                let line_end = line.byte_start + line.text.len();
-                if is_placeholder || (target >= line.byte_start && target <= line_end) {
-                    let x = if is_placeholder {
-                        px(0.0)
-                    } else {
-                        line.shaped.x_for_index(target - line.byte_start)
-                    };
-                    cursor_quad = Some(fill(
-                        Bounds::new(
-                            point(
-                                bounds.left() + x,
-                                bounds.top() + line_height * row as f32 + px(2.0),
-                            ),
-                            size(px(2.0), line_height - px(4.0)),
-                        ),
-                        cursor_color,
-                    ));
-                    break;
-                }
-            }
+            let cx_pos = if is_placeholder { px(0.0) } else { cursor_x };
+            let c_row = if is_placeholder { 0 } else { cursor_row };
+            cursor_quad = Some(fill(
+                Bounds::new(
+                    point(
+                        bounds.left() + cx_pos - scroll_x,
+                        bounds.top() + line_height * c_row as f32 - scroll_y + px(2.0),
+                    ),
+                    size(px(2.0), line_height - px(4.0)),
+                ),
+                cursor_color,
+            ));
         } else if !is_placeholder {
             for (row, line) in shaped_lines.iter().enumerate() {
                 let line_start = line.byte_start;
@@ -1289,7 +1874,10 @@ impl Element for InputElement {
                 if ex > sx {
                     selection_quads.push(fill(
                         Bounds::new(
-                            point(bounds.left() + sx, bounds.top() + line_height * row as f32),
+                            point(
+                                bounds.left() + sx - scroll_x,
+                                bounds.top() + line_height * row as f32 - scroll_y,
+                            ),
                             size(ex - sx, line_height),
                         ),
                         sel_color,
@@ -1303,6 +1891,8 @@ impl Element for InputElement {
             selection_quads,
             cursor_quad,
             line_height,
+            scroll_x,
+            scroll_y,
             is_placeholder,
         }
     }
@@ -1329,10 +1919,16 @@ impl Element for InputElement {
         }
 
         let lh = prepaint.line_height;
+        let sx = prepaint.scroll_x;
+        let sy = prepaint.scroll_y;
         for (row, line) in prepaint.lines.iter().enumerate() {
+            let y = bounds.top() + lh * row as f32 - sy;
+            if y + lh < bounds.top() || y > bounds.bottom() {
+                continue;
+            }
             if !line.shaped.text.is_empty() {
                 let _ = line.shaped.paint(
-                    point(bounds.left(), bounds.top() + lh * row as f32),
+                    point(bounds.left() - sx, y),
                     lh,
                     TextAlign::Left,
                     None,
@@ -1353,11 +1949,12 @@ impl Element for InputElement {
         } else {
             std::mem::take(&mut prepaint.lines)
         };
-        let lh = prepaint.line_height;
         self.input.update(cx, |input, _| {
             input.last_lines = stored_lines;
             input.last_bounds = Some(bounds);
             input.last_line_height = lh;
+            input.scroll_x = sx;
+            input.scroll_y = sy;
         });
     }
 }
@@ -1406,10 +2003,15 @@ impl Render for CommandInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::reverse_search))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::insert_newline))
             .on_action(cx.listener(Self::interrupt))
+            .on_action(cx.listener(Self::eof))
             .on_action(cx.listener(Self::clear_action))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1505,15 +2107,49 @@ pub fn highlight_shell_line(line: &str, theme: &Theme) -> Vec<(usize, Hsla)> {
     out
 }
 
+pub fn filter_reverse_history(history: &[String], query: &str, limit: usize) -> Vec<String> {
+    let needle = query.to_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in history.iter().rev() {
+        let matches = needle.is_empty() || entry.to_lowercase().contains(&needle);
+        if matches && seen.insert(entry.as_str()) {
+            out.push(entry.clone());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_zsh_history(raw: &str, max_entries: usize) -> Vec<String> {
     let mut entries = Vec::new();
+    let mut current: Option<String> = None;
+
     for line in raw.lines() {
-        let cmd = if let Some(rest) = line.strip_prefix(": ") {
-            rest.split_once(';').map(|(_, c)| c).unwrap_or(line)
+        let chunk = if let Some(buf) = &mut current {
+            buf.push('\n');
+            if let Some(stripped) = line.strip_suffix('\\') {
+                buf.push_str(stripped);
+                continue;
+            }
+            buf.push_str(line);
+            current.take().unwrap()
         } else {
-            line
+            let cmd = if let Some(rest) = line.strip_prefix(": ") {
+                rest.split_once(';').map(|(_, c)| c).unwrap_or(line)
+            } else {
+                line
+            };
+            if let Some(stripped) = cmd.strip_suffix('\\') {
+                current = Some(stripped.to_string());
+                continue;
+            }
+            cmd.to_string()
         };
-        let trimmed = cmd.trim();
+
+        let trimmed = chunk.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1521,6 +2157,12 @@ pub fn parse_zsh_history(raw: &str, max_entries: usize) -> Vec<String> {
             continue;
         }
         entries.push(trimmed.to_string());
+    }
+    if let Some(buf) = current {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() && !entries.last().is_some_and(|last: &String| last == trimmed) {
+            entries.push(trimmed.to_string());
+        }
     }
     if entries.len() > max_entries {
         let excess = entries.len() - max_entries;
@@ -1629,18 +2271,51 @@ fn load_shell_history(max_entries: usize) -> Vec<String> {
 
     #[cfg(not(windows))]
     {
+        let shell = crate::shell_integration::default_shell();
+        let kind = crate::shell_integration::detect_shell_kind(&shell);
+
+        if let Some(histfile) = std::env::var_os("HISTFILE").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(histfile);
+            let parser: fn(&str, usize) -> Vec<String> = match kind {
+                crate::shell_integration::ShellKind::Bash => parse_bash_history,
+                crate::shell_integration::ShellKind::Fish => parse_fish_history,
+                _ => {
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("bash"))
+                    {
+                        parse_bash_history
+                    } else if p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("fish"))
+                    {
+                        parse_fish_history
+                    } else {
+                        parse_zsh_history
+                    }
+                }
+            };
+            if let Some(entries) = load_history_file(&p, parser, max_entries) {
+                return entries;
+            }
+        }
+
         let Some(home) = crate::platform::home_dir() else {
             return Vec::new();
         };
+        let fish_path = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join("fish")
+            .join("fish_history");
         let zsh = (home.join(".zsh_history"), parse_zsh_history as fn(&str, usize) -> Vec<String>);
         let bash = (home.join(".bash_history"), parse_bash_history as fn(&str, usize) -> Vec<String>);
-        let fish = (
-            home.join(".local").join("share").join("fish").join("fish_history"),
-            parse_fish_history as fn(&str, usize) -> Vec<String>,
-        );
+        let fish = (fish_path, parse_fish_history as fn(&str, usize) -> Vec<String>);
 
-        let shell = crate::shell_integration::default_shell();
-        let ordered = match crate::shell_integration::detect_shell_kind(&shell) {
+        let ordered = match kind {
             crate::shell_integration::ShellKind::Bash => [bash, zsh, fish],
             crate::shell_integration::ShellKind::Fish => [fish, zsh, bash],
             _ => [zsh, bash, fish],
@@ -1652,79 +2327,6 @@ fn load_shell_history(max_entries: usize) -> Vec<String> {
         }
         Vec::new()
     }
-}
-
-pub(crate) fn previous_grapheme(s: &str, offset: usize) -> usize {
-    s.grapheme_indices(true)
-        .rev()
-        .find_map(|(idx, _)| (idx < offset).then_some(idx))
-        .unwrap_or(0)
-}
-
-pub(crate) fn next_grapheme(s: &str, offset: usize) -> usize {
-    s.grapheme_indices(true)
-        .find_map(|(idx, _)| (idx > offset).then_some(idx))
-        .unwrap_or(s.len())
-}
-
-pub fn previous_word_boundary(s: &str, offset: usize) -> usize {
-    let mut i = offset.min(s.len());
-    let before = &s[..i];
-    let mut seen_word = false;
-    for (idx, ch) in before.char_indices().rev() {
-        let is_word = ch.is_alphanumeric() || ch == '_' || ch == '-';
-        if !seen_word {
-            if is_word {
-                seen_word = true;
-            }
-            i = idx;
-        } else if is_word {
-            i = idx;
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-pub fn next_word_boundary(s: &str, offset: usize) -> usize {
-    let start = offset.min(s.len());
-    let after = &s[start..];
-    let mut seen_word = false;
-    for (idx, ch) in after.char_indices() {
-        let is_word = ch.is_alphanumeric() || ch == '_' || ch == '-';
-        if !seen_word {
-            if is_word {
-                seen_word = true;
-            }
-        } else if !is_word {
-            return start + idx;
-        }
-    }
-    s.len()
-}
-
-pub(crate) fn line_start_offset(s: &str, offset: usize) -> usize {
-    s[..offset.min(s.len())]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0)
-}
-
-pub(crate) fn line_end_offset(s: &str, offset: usize) -> usize {
-    let start = offset.min(s.len());
-    s[start..]
-        .find('\n')
-        .map(|i| start + i)
-        .unwrap_or(s.len())
-}
-
-pub(crate) fn advance_chars(s: &str, line_start: usize, line_end: usize, col: usize) -> usize {
-    s[line_start..line_end]
-        .char_indices()
-        .nth(col)
-        .map(|(i, _)| line_start + i)
-        .unwrap_or(line_end)
 }
 
 #[cfg(test)]
@@ -1801,5 +2403,19 @@ echo hi
         assert_eq!(previous_word_boundary(s, 11), 4);
         assert_eq!(next_word_boundary(s, 0), 3);
         assert_eq!(next_word_boundary(s, 4), 10);
+    }
+
+    #[test]
+    fn parses_multiline_zsh_history_and_filters_reverse_search() {
+        let raw = "\
+: 1700000001:0;echo one \\
+two
+: 1700000002:0;git status
+: 1700000003:0;ECHO DONE
+";
+        let parsed = parse_zsh_history(raw, 10);
+        assert_eq!(parsed, vec!["echo one \ntwo", "git status", "ECHO DONE"]);
+        let matches = filter_reverse_history(&parsed, "echo", 5);
+        assert_eq!(matches, vec!["ECHO DONE", "echo one \ntwo"]);
     }
 }

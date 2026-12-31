@@ -4956,8 +4956,10 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "memchr",
  "parking_lot",
  "portable-pty",
+ "serde",
  "serde_json",
  "unicode-segmentation",
 ]

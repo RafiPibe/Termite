@@ -1,6 +1,56 @@
 //! Cross-platform paths, shell escaping, and keyboard shortcut display labels.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Writes `contents` to `path` via a sibling temp file and atomic rename.
+pub fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&tmp_path, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
 
 /// Returns the current user's home directory across Unix and Windows.
 pub fn home_dir() -> Option<PathBuf> {
@@ -175,6 +225,31 @@ pub mod shortcuts {
     pub const SHORTCUTS: &str = "Ctrl+Shift+/";
 
     #[cfg(target_os = "macos")]
+    pub const FIND: &str = "⌘F";
+    #[cfg(not(target_os = "macos"))]
+    pub const FIND: &str = "Ctrl+Shift+F";
+
+    #[cfg(target_os = "macos")]
+    pub const NEW_WINDOW: &str = "⌘N";
+    #[cfg(not(target_os = "macos"))]
+    pub const NEW_WINDOW: &str = "Ctrl+Shift+N";
+
+    #[cfg(target_os = "macos")]
+    pub const SETTINGS: &str = "⌘,";
+    #[cfg(not(target_os = "macos"))]
+    pub const SETTINGS: &str = "Ctrl+,";
+
+    #[cfg(target_os = "macos")]
+    pub const ZOOM_PANE: &str = "⌘⇧Enter";
+    #[cfg(not(target_os = "macos"))]
+    pub const ZOOM_PANE: &str = "Ctrl+Shift+Enter";
+
+    #[cfg(target_os = "macos")]
+    pub const UNDO_REDO: &str = "⌘Z / ⌘⇧Z";
+    #[cfg(not(target_os = "macos"))]
+    pub const UNDO_REDO: &str = "Ctrl+Z / Ctrl+Y";
+
+    #[cfg(target_os = "macos")]
     pub const SHORTCUTS_PILL: &str = "⌘/";
     #[cfg(not(target_os = "macos"))]
     pub const SHORTCUTS_PILL: &str = "?";
@@ -221,6 +296,8 @@ mod tests {
         assert_eq!(escape_posix_arg("/Users/me/app"), "/Users/me/app");
         assert_eq!(escape_posix_arg("/tmp/my app"), "'/tmp/my app'");
         assert_eq!(escape_posix_arg("it's"), "'it'\\''s'");
+        assert_eq!(escape_posix_arg("feat;touch$(id)"), "'feat;touch$(id)'");
+        assert_eq!(escape_posix_arg("a`id`|b"), "'a`id`|b'");
     }
 
     #[test]
@@ -234,6 +311,7 @@ mod tests {
             r"'C:\Users\me\My Docs'"
         );
         assert_eq!(escape_powershell_arg("it's"), "'it''s'");
+        assert_eq!(escape_powershell_arg("feat;whoami"), "'feat;whoami'");
     }
 
     #[test]
@@ -261,5 +339,31 @@ mod tests {
         assert!(home.as_ref().is_some_and(|p| !p.as_os_str().is_empty()));
         let cfg = config_dir();
         assert!(cfg.as_ref().is_some_and(|p| !p.as_os_str().is_empty()));
+    }
+
+    #[test]
+    fn atomic_write_creates_and_overwrites_without_leaving_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("termite-atomic-write-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("nested").join("session.json");
+
+        atomic_write(&target, b"{\"v\":1}").expect("initial atomic write");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":1}");
+
+        atomic_write(&target, b"{\"v\":2,\"ok\":true}").expect("overwrite atomic write");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"v\":2,\"ok\":true}"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["session.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
