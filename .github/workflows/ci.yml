@@ -4,15 +4,19 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  macos:
+    name: macOS
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -21,19 +25,6 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux system libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxcb1-dev \
-            libwayland-dev \
-            libvulkan-dev \
-            libfontconfig1-dev \
-            pkg-config
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -45,5 +36,95 @@ jobs:
         run: cargo test
 
       - name: Check packaging script syntax
-        if: runner.os != 'Windows'
         run: bash -n scripts/bundle-macos.sh scripts/bundle-linux.sh
+
+      - name: Bundle Termite.app
+        run: bash scripts/bundle-macos.sh
+
+      - name: Archive Termite.app
+        run: |
+          cd target/release
+          ditto -c -k --keepParent Termite.app termite-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termite-macos
+          path: target/release/termite-macos-arm64.zip
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxkbcommon-x11-dev \
+            libvulkan1 \
+            libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check
+        run: cargo check --all-targets
+
+      - name: Test
+        run: cargo test
+
+      - name: Check packaging script syntax
+        run: bash -n scripts/bundle-macos.sh scripts/bundle-linux.sh
+
+      - name: Bundle Linux tarball and .deb
+        run: bash scripts/bundle-linux.sh --deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termite-linux
+          path: |
+            target/release/termite-linux-*.tar.gz
+            target/release/termite_*.deb
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check
+        run: cargo check --all-targets
+
+      - name: Test
+        run: cargo test
+
+      - name: Bundle Windows zip
+        shell: pwsh
+        run: ./scripts/bundle-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termite-windows
+          path: target/release/termite-windows-*.zip

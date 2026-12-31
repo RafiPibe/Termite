@@ -91,7 +91,7 @@ pub fn config_dir() -> Option<PathBuf> {
         if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(appdata).join("Termite"));
         }
-        return Some(home_dir()?.join(".config").join("termite"));
+        Some(home_dir()?.join(".config").join("termite"))
     }
     #[cfg(target_os = "macos")]
     {

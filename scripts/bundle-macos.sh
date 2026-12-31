@@ -8,12 +8,23 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
+DO_INSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --install) DO_INSTALL=1 ;;
+    *)
+      echo "Usage: $0 [--install]" >&2
+      exit 1
+      ;;
+  esac
+done
+
 cd "$ROOT_DIR"
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
 
 # Precompile Metal shaders using full Xcode if available for fastest launch.
-if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+if [ -d "/Applications/Xcode.app/Contents/Developer" ] && DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer" xcrun -f metal >/dev/null 2>&1; then
   DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer" cargo build --release --no-default-features
 else
   cargo build --release
@@ -57,6 +68,44 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Folder</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.folder</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Shell Script</string>
+            <key>CFBundleTypeRole</key>
+            <string>Shell</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>command</string>
+                <string>sh</string>
+                <string>zsh</string>
+                <string>bash</string>
+                <string>fish</string>
+                <string>tool</string>
+            </array>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.apple.terminal.shell-script</string>
+                <string>public.shell-script</string>
+                <string>public.unix-executable</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST
@@ -74,3 +123,13 @@ fi
 codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 echo "Bundled & signed ($SIGN_IDENTITY): $APP_DIR"
+
+if [ "$DO_INSTALL" -eq 1 ]; then
+  DEST_APP="/Applications/Termite.app"
+  rm -rf "$DEST_APP"
+  cp -R "$APP_DIR" "$DEST_APP"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST_APP" || true
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$DEST_APP/Contents/MacOS/termite" "$HOME/.local/bin/termite"
+  echo "Installed: $DEST_APP and $HOME/.local/bin/termite"
+fi

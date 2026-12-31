@@ -1655,6 +1655,34 @@ impl TerminalPane {
         cx.notify();
     }
 
+    pub fn queue_initial_command(&mut self, command: String, cx: &mut Context<Self>) {
+        let trimmed = command.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let engine_weak = Arc::downgrade(&engine);
+        cx.spawn(async move |this, cx| {
+            for _ in 0..60 {
+                let ready = engine_weak
+                    .upgrade()
+                    .is_some_and(|e| e.state.lock().shell_ready);
+                if ready {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            let _ = this.update(cx, |pane, cx| {
+                pane.run_command(&trimmed, cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn tab_title(&self) -> String {
         if let Some(engine) = &self.engine {
             let st = engine.state.lock();

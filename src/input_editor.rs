@@ -2196,6 +2196,7 @@ pub fn parse_bash_history(raw: &str, max_entries: usize) -> Vec<String> {
     entries
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 pub fn parse_fish_history(raw: &str, max_entries: usize) -> Vec<String> {
     let mut entries = Vec::new();
     for line in raw.lines() {

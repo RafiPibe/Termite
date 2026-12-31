@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -716,7 +716,7 @@ pub struct TerminalEngine {
     write_tx: SyncSender<Vec<u8>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     child: Mutex<Option<Box<dyn Child + Send>>>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     reader_exited: Arc<AtomicBool>,
     pub wakeup_rx: async_channel::Receiver<()>,
 }
@@ -852,9 +852,9 @@ impl TerminalEngine {
 
         let reader_state = state.clone();
         let reader_wakeup = wakeup_tx;
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let reader_exited = Arc::new(AtomicBool::new(false));
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let reader_exited_flag = reader_exited.clone();
         std::thread::Builder::new()
             .name("termite-pty-reader".to_string())
@@ -885,7 +885,7 @@ impl TerminalEngine {
                     }
                     st.exited = true;
                 }
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 reader_exited_flag.store(true, Ordering::Release);
                 let _ = reader_wakeup.try_send(());
             })
@@ -898,7 +898,7 @@ impl TerminalEngine {
             write_tx,
             master,
             child: Mutex::new(Some(child)),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             reader_exited,
             wakeup_rx,
         })
@@ -1104,7 +1104,7 @@ impl TerminalEngine {
         st.blocks[skip..].to_vec()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn child_pid(&self) -> Option<u32> {
         self.child.lock().as_ref().and_then(|c| c.process_id())
     }

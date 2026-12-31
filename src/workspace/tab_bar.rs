@@ -51,10 +51,10 @@ impl TermiteWorkspace {
             .overflow_hidden();
 
         #[cfg(target_os = "linux")]
-        if !self.sidebar_open {
-            if let Some(left_controls) = self.render_linux_caption_buttons(true, window, cx) {
-                tabs_area = tabs_area.child(left_controls);
-            }
+        if !self.sidebar_open
+            && let Some(left_controls) = self.render_linux_caption_buttons(true, window, cx)
+        {
+            tabs_area = tabs_area.child(left_controls);
         }
 
         if !self.sidebar_open {

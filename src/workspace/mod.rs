@@ -7,6 +7,7 @@ mod sidebar;
 mod tab_bar;
 mod window_chrome;
 
+#[cfg(not(target_os = "windows"))]
 use self::window_chrome::handle_titlebar_drag_mouse_down;
 #[cfg(target_os = "linux")]
 use self::window_chrome::handle_titlebar_right_click;
@@ -277,12 +278,13 @@ pub struct TermiteWorkspace {
 impl TermiteWorkspace {
     #[allow(dead_code)]
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self::new_with_options(true, None, cx)
+        Self::new_with_options(true, None, None, cx)
     }
 
     pub fn new_with_options(
         restore_session: bool,
         initial_cwd: Option<PathBuf>,
+        initial_command: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
         let config = AppConfig::load();
@@ -349,6 +351,11 @@ impl TermiteWorkspace {
             ws.restore_or_init(cx);
         } else {
             ws.add_tab(initial_cwd, cx);
+            if let Some(cmd) = initial_command
+                && let Some(pane) = ws.active_pane_entity()
+            {
+                pane.update(cx, |p, cx| p.queue_initial_command(cmd, cx));
+            }
         }
         let history_slot = ws.shared_history.clone();
         cx.spawn(async move |_this, cx| {
@@ -1080,7 +1087,7 @@ impl TermiteWorkspace {
     // Actions
     fn on_new_window(&mut self, _: &NewWindow, _window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.active_cwd(cx);
-        crate::open_termite_window(cx, false, cwd);
+        crate::open_termite_window(cx, false, cwd, None);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {

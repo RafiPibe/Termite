@@ -2,7 +2,7 @@
 Name=Termite
 GenericName=Terminal Emulator
 Comment=Fast GPU-accelerated terminal with command blocks
-Exec=termite
+Exec=termite %F
 Icon=dev.termite.terminal
 Terminal=false
 Type=Application

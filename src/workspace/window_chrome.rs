@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(not(target_os = "windows"))]
 pub(super) fn handle_titlebar_drag_mouse_down(ev: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
     if ev.click_count >= 2 {
