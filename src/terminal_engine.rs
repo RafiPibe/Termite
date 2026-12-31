@@ -1252,6 +1252,30 @@ mod tests {
         }
         assert!(engine.state.lock().integration_active);
 
+        // Clear any runner-inherited LC_ALL first so the next precmd/urlencode cycle
+        // proves `__termite_urlencode` does not leak `LC_ALL=C` back into the shell.
+        engine.submit_command("unset LC_ALL");
+        let unset_deadline = Instant::now() + Duration::from_secs(10);
+        let mut unset_done = false;
+        while Instant::now() < unset_deadline {
+            let st = engine.state.lock();
+            if st.blocks.iter().any(|b| {
+                matches!(
+                    b.status,
+                    BlockStatus::Completed {
+                        exit_code: Some(0),
+                        ..
+                    }
+                )
+            }) {
+                unset_done = true;
+                break;
+            }
+            drop(st);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(unset_done, "expected unset LC_ALL command to complete");
+
         engine.submit_command("echo \"LC_ALL=[${LC_ALL:-}]\"");
         let cmd_deadline = Instant::now() + Duration::from_secs(10);
         let mut found = false;
@@ -1295,7 +1319,19 @@ mod tests {
 
         // Emulate a user PROMPT_COMMAND hook returning 0 placed between start and end hooks.
         engine.submit_command("user_hook() { local rc=$?; echo HOOK_RC=$rc; }; PROMPT_COMMAND='__termite_precmd_start; user_hook; __termite_precmd_end'");
-        std::thread::sleep(Duration::from_millis(200));
+        let hook_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < hook_deadline {
+            if engine
+                .state
+                .lock()
+                .blocks
+                .iter()
+                .any(|b| matches!(b.status, BlockStatus::Completed { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         engine.submit_command("sh -c 'exit 19'");
         let cmd_deadline = Instant::now() + Duration::from_secs(10);
         let mut found = false;
